@@ -2,7 +2,18 @@
 
 Guild Wars 2 Nexus 插件，作者：协同学院。
 
-【激战2的小夭竺】视频攻略大全。插件使用自有 Win32 窗口嵌入 WebView2，主页面不会调用系统默认浏览器；页面中的 `target=_blank` 和 `window.open` 请求会交给系统默认浏览器。
+【激战2的小夭竺】视频攻略大全。插件使用自有 Win32 窗口嵌入 WebView2。视频与官方登录在插件内打开，其他普通 HTTP/HTTPS 新窗口链接交给系统浏览器。
+
+## 高清播放（源码 1.1.0）
+
+1. 点击标题栏“登录”，在 B 站官方页面登录。账号由插件自己的 WebView2 profile 保存在本机，系统浏览器的登录态不会自动迁入。
+2. 确认登录后，“登录”自动替换为 B 站昵称，长昵称省略；账号失效或无法核验时恢复登录入口。
+3. 点击“宝典”选择视频；已选择视频时点击标题栏“播放”可重新准备。页面只显示当前账号实际获得的兼容档位，最高 1080P，支持暂停、拖进度、音量、倍速与清晰度切换。
+4. 点击“宝典”返回选集；关闭窗口停止两条媒体轨道，重新打开保留浏览器登录态。
+
+本轮只处理小夭竺（UID 1846648930）视频的第 1 P，多 P 切换暂缓。没有高清权限时不会虚构轨道。播放页 HTML/JS 内嵌 DLL，无需额外文件、播放器或本地服务；WinHTTP 只读取当前官方响应提供的 CDN 地址，分段不超过 1 MiB，不导出 Cookie、不上传账号或保存视频文件。
+
+打开窗口、返回宝典和重试播放时核验账号；登录页每 5 秒、其他页面每 60 秒核验。昵称只保存在内存。实现边界与本机验证结果见 [高清播放验证](docs/hd-playback.md)。源码已升级，`release/` 内安装包仍为历史版本，本次没有创建新 Release。
 
 ## 功能
 
@@ -24,12 +35,18 @@ Guild Wars 2 Nexus 插件，作者：协同学院。
 
 ```text
 YaoZhuGuide.cpp          插件源码
+BrowserPlayback.*       页面适配、账号昵称与播放生命周期
+BrowserMediaTransport.* WinHTTP 有界媒体分段
+BrowserInternal.h       主窗口与播放模块边界
 YaoZhuGuide.sln          Visual Studio 解决方案
 YaoZhuGuide.vcxproj      x64 DLL 工程
 YaoZhuGuide.ini          默认配置
 assets/                  Nexus Quick Access 图标
 YaoZhuGuide.rc           DLL 内嵌图标资源
-resource.h               图标资源 ID
+resource.h               内嵌图标与播放页资源 ID
+playback-prototype/      内嵌的自有播放页 HTML/JS
+tests/                   原生检查与独立 DLL 验证宿主
+docs/                    实现与验收边界
 fetch-webview2.nu        下载并解压 WebView2 C++ SDK
 release/                 已验证的发布安装包
 .github/workflows/       GitHub Release 工作流
@@ -43,6 +60,7 @@ release/                 已验证的发布安装包
 
 - Windows
 - Visual Studio C++ x64 工具链
+- MSVC v145 与 Windows SDK 10.0.26100.0（包含 C++/WinRT、WinHTTP）
 - Nushell
 - Microsoft Edge WebView2 Runtime（运行插件的机器需要）
 
@@ -59,12 +77,13 @@ msbuild YaoZhuGuide.sln /m /t:Rebuild /p:Configuration=Release /p:Platform=x64
 build\x64\Release\YaoZhuGuide.dll
 ```
 
-可在 x64 Native Tools 命令行验证内嵌图标、默认地址、旧版 INI 迁移、Raidcore 签名和版本：
+Release 构建完成后，在 x64 Native Tools 命令行验证昵称数据、URL/Range、内嵌播放器/图标、默认地址、旧版 INI 迁移、Raidcore 签名和版本：
 
 ```bat
-cl /nologo /std:c++20 /EHsc /utf-8 /MT /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /Ivendor\WebView2\build\native\include tests\single-dll.cpp /Febuild\single-dll-test.exe /Fobuild\single-dll-test.obj /link /LIBPATH:vendor\WebView2\build\native\x64 WebView2LoaderStatic.lib dbghelp.lib user32.lib gdi32.lib comctl32.lib shell32.lib ole32.lib oleaut32.lib advapi32.lib version.lib shlwapi.lib
-build\single-dll-test.exe
+tests\build-checks.cmd
 ```
+
+增加 `preview` 参数可编译独立验收宿主。`tests/verify-dll.mjs` 供已有 Playwright 开发环境使用，要求本人登录的独立 Chromium profile 与手动启动的宿主；不是 DLL 依赖。宿主只在显式传入端口时开放本机调试，正式插件不主动开启调试端口。账号状态测试使用 fixture，真实扫码登录及游戏内验收需分别进行。
 
 ## 配置与手动安装
 

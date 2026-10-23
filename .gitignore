@@ -4,3 +4,5 @@
 *.user
 *.suo
 *.VC.db
+.local/
+node_modules/

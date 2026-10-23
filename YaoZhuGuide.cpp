@@ -7,6 +7,7 @@
 #include <wrl.h>
 #include <WebView2.h>
 #include "resource.h"
+#include "BrowserInternal.h"
 
 #include <algorithm>
 #include <atomic>
@@ -140,12 +141,11 @@ struct AddonDefinition_t
     const char* UpdateLink;
 };
 
-namespace
+namespace atlas_browser
 {
 constexpr UINT kShutdownMessage = WM_APP + 1;
 constexpr wchar_t kWindowClassName[] = L"YaoZhuGuideWindowClass";
 constexpr wchar_t kAddonFileBaseName[] = L"YaoZhuGuide";
-constexpr wchar_t kAddonDisplayName[] = L"小夭竺宝典";
 constexpr wchar_t kDefaultUrl[] = L"https://v2.gw2.org.cn/bilibili-topic";
 constexpr int kDefaultWindowWidth = 1000;
 constexpr int kDefaultWindowHeight = 640;
@@ -159,6 +159,10 @@ constexpr int kOpacitySliderWidth = 180;
 constexpr int kMinimizeButtonId = 1002;
 constexpr int kMaximizeButtonId = 1003;
 constexpr int kCloseButtonId = 1004;
+constexpr int kGuideButtonId = 1010;
+constexpr int kLoginButtonId = 1011;
+constexpr int kPlayButtonId = 1012;
+constexpr int kAccountLabelId = 1013;
 constexpr int kRuntimeErrorTitleId = 1005;
 constexpr int kRuntimeErrorDetailId = 1006;
 constexpr int kRuntimeOpenButtonId = 1007;
@@ -210,6 +214,10 @@ HWND g_opacityValueLabel = nullptr;
 HWND g_minimizeButton = nullptr;
 HWND g_maximizeButton = nullptr;
 HWND g_closeButton = nullptr;
+HWND g_guideButton = nullptr;
+HWND g_loginButton = nullptr;
+HWND g_playButton = nullptr;
+HWND g_accountLabel = nullptr;
 HWND g_runtimeErrorTitle = nullptr;
 HWND g_runtimeErrorDetail = nullptr;
 HWND g_runtimeOpenButton = nullptr;
@@ -715,7 +723,7 @@ void PaintTitleBar(HWND window, HDC deviceContext)
         6 + kTitleTextWidth,
         kTitleBarHeight,
     };
-    DrawTextW(
+    if (clientBounds.right >= 740) DrawTextW(
         deviceContext,
         g_windowStatus.c_str(),
         -1,
@@ -931,11 +939,13 @@ void LayoutWindow(HWND window)
     constexpr int margin = 6;
     constexpr int labelWidth = 52;
     constexpr int valueWidth = 48;
-    const int labelX = margin + kTitleTextWidth;
+    const int labelX = margin + (clientWidth >= 740 ? kTitleTextWidth : 0);
     const int sliderX = labelX + labelWidth + margin;
-    const int buttonAreaWidth = kTitleButtonWidth * kTitleButtonCount;
+    const bool loggedIn = !BilibiliNickname().empty();
+    const int accountWidth = loggedIn ? (clientWidth >= 740 ? 140 : 96) : 60;
+    const int buttonAreaWidth = kTitleButtonWidth * kTitleButtonCount + 120 + accountWidth;
     const int availableSliderWidth = std::max(
-        80,
+        24,
         clientWidth
             - sliderX
             - valueWidth
@@ -944,6 +954,18 @@ void LayoutWindow(HWND window)
     const int sliderWidth = std::min(kOpacitySliderWidth, availableSliderWidth);
     const int valueX = sliderX + sliderWidth + margin;
     const int controlHeight = kOpacityControlHeight;
+
+    const int playbackX = clientWidth - buttonAreaWidth;
+    if (g_guideButton) SetWindowPos(g_guideButton, HWND_TOP,
+        playbackX, margin, 56, controlHeight, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if (g_playButton) SetWindowPos(g_playButton, HWND_TOP,
+        playbackX + 60 + accountWidth, margin, 56, controlHeight, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if (g_loginButton) SetWindowPos(g_loginButton, HWND_TOP,
+        playbackX + 60, margin, 56, controlHeight,
+        SWP_NOACTIVATE | (loggedIn ? SWP_HIDEWINDOW : SWP_SHOWWINDOW));
+    if (g_accountLabel) SetWindowPos(g_accountLabel, HWND_TOP,
+        playbackX + 60, margin, accountWidth - 4, controlHeight,
+        SWP_NOACTIVATE | (loggedIn ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
 
     if (g_opacityLabel)
     {
@@ -1125,14 +1147,28 @@ bool InitializeOpacityControls(HWND window, int opacityPercent)
         g_module,
         nullptr);
 
+    g_guideButton = CreateWindowExW(0, L"BUTTON", L"宝典", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kGuideButtonId)), g_module, nullptr);
+    g_loginButton = CreateWindowExW(0, L"BUTTON", L"登录", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kLoginButtonId)), g_module, nullptr);
+    g_playButton = CreateWindowExW(0, L"BUTTON", L"播放", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kPlayButtonId)), g_module, nullptr);
+    g_accountLabel = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_CENTERIMAGE | SS_ENDELLIPSIS,
+        0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAccountLabelId)), g_module, nullptr);
+
     // Roll back partial creation so resize messages never target stale handles.
     if (!g_opacityLabel
         || !g_opacitySlider
         || !g_opacityValueLabel
         || !g_minimizeButton
         || !g_maximizeButton
-        || !g_closeButton)
+        || !g_closeButton || !g_guideButton || !g_loginButton || !g_playButton || !g_accountLabel)
     {
+        for (auto* handle : {&g_guideButton, &g_loginButton, &g_playButton, &g_accountLabel})
+        {
+            if (*handle) DestroyWindow(*handle);
+            *handle = nullptr;
+        }
         if (g_closeButton)
         {
             DestroyWindow(g_closeButton);
@@ -1633,6 +1669,11 @@ HRESULT HandleNewWindowRequested(
         return S_OK;
     }
 
+    if (OpenPlaybackLink(uri))
+    {
+        CoTaskMemFree(uri);
+        return S_OK;
+    }
     if (!OpenExternalUrl(uri))
     {
         // Keep the embedded page unchanged when the system association cannot
@@ -1651,6 +1692,7 @@ HRESULT HandleNewWindowRequested(
 
 void CloseWebView(HWND window)
 {
+    ClosePlayback();
     if (g_webView && g_newWindowHandlerRegistered)
     {
         g_webView->remove_NewWindowRequested(g_newWindowToken);
@@ -1707,6 +1749,10 @@ LRESULT CALLBACK BrowserWindowProc(HWND window, UINT message, WPARAM wParam, LPA
         return defaultHit;
     }
 
+    case WM_TIMER:
+        if (wParam == kPlaybackTimer) { TickPlayback(); return 0; }
+        return DefWindowProcW(window, message, wParam, lParam);
+
     case WM_SIZE:
         LayoutWindow(window);
         return 0;
@@ -1753,6 +1799,15 @@ LRESULT CALLBACK BrowserWindowProc(HWND window, UINT message, WPARAM wParam, LPA
         {
             switch (LOWORD(wParam))
             {
+            case kGuideButtonId:
+                ReturnToGuide();
+                return 0;
+            case kLoginButtonId:
+                LoginToBilibili();
+                return 0;
+            case kPlayButtonId:
+                RetryPlayback();
+                return 0;
             case kRuntimeOpenButtonId:
                 if (OpenExternalUrl(kWebView2DownloadUrl))
                 {
@@ -1826,6 +1881,10 @@ LRESULT CALLBACK BrowserWindowProc(HWND window, UINT message, WPARAM wParam, LPA
         g_minimizeButton = nullptr;
         g_maximizeButton = nullptr;
         g_closeButton = nullptr;
+        g_guideButton = nullptr;
+        g_loginButton = nullptr;
+        g_playButton = nullptr;
+        g_accountLabel = nullptr;
         g_runtimeErrorTitle = nullptr;
         g_runtimeErrorDetail = nullptr;
         g_runtimeOpenButton = nullptr;
@@ -1888,7 +1947,7 @@ HRESULT InitializeWebView(HWND window, const std::wstring& url)
                 const HRESULT controllerResult = environment->CreateCoreWebView2Controller(
                     window,
                     Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                        [window, url](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT
+                        [window, url, environment = ComPtr<ICoreWebView2Environment>(environment)](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT
                         {
                             if (FAILED(result) || !controller)
                             {
@@ -1939,6 +1998,16 @@ HRESULT InitializeWebView(HWND window, const std::wstring& url)
                                 return S_OK;
                             }
                             g_newWindowHandlerRegistered = true;
+
+                            hr = InitializePlayback(environment.Get(), url);
+                            if (FAILED(hr))
+                            {
+                                ClosePlayback();
+                                LogHresult(L"初始化高清播放器", hr);
+                                SetBrowserStatus(window, L"小夭竺宝典 - 高清播放器初始化失败");
+                                FinishInitialization();
+                                return S_OK;
+                            }
 
                             hr = g_webView->Navigate(url.c_str());
                             if (FAILED(hr))
@@ -2223,6 +2292,8 @@ void AddonUnload()
 }
 }
 
+using namespace atlas_browser;
+
 extern "C" __declspec(dllexport) AddonDefinition_t* GetAddonDef()
 {
     static AddonDefinition_t definition{
@@ -2230,7 +2301,7 @@ extern "C" __declspec(dllexport) AddonDefinition_t* GetAddonDef()
         0xEA4022D7u,
         kNexusApiVersion,
         "小夭竺宝典",
-        {1, 0, 3, 0},
+        {1, 1, 0, 0},
         "协同学院",
         "【激战2的小夭竺】视频攻略大全",
         AddonLoad,

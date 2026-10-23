@@ -1,3 +1,5 @@
 #pragma once
 
 #define IDR_YAOZHU_ICON 101
+#define IDR_YAOZHU_PLAYER_HTML 102
+#define IDR_YAOZHU_PLAYER_JS 103

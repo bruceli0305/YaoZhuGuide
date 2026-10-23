@@ -1,3 +1,5 @@
 #include "resource.h"
 
 IDR_YAOZHU_ICON PNG "assets\\YaoZhuGuideIcon.png"
+IDR_YAOZHU_PLAYER_HTML RCDATA "playback-prototype\\player.html"
+IDR_YAOZHU_PLAYER_JS RCDATA "playback-prototype\\player.js"
