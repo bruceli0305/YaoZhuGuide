@@ -30,7 +30,13 @@ enum class Surface { Guide, Official, Login, Player };
 struct PlaybackState
 {
     ComPtr<ICoreWebView2Environment> environment;
-    ComPtr<ICoreWebView2_2> webView2;
+    ComPtr<ICoreWebView2_2> sourceView2;
+    ComPtr<ICoreWebView2Controller> sourceController;
+    ComPtr<ICoreWebView2> sourceView;
+    std::wstring sourcePending, returnUrl;
+    EventRegistrationToken sourceStarting{}, sourceDom{}, sourceMessage{}, sourceWindow{};
+    bool sourceCreating = false, playerReady = false, loginResume = false;
+    MediaTransport catalogTransport;
     MediaTransport transport;
     std::vector<DeferredMedia> requests;
     std::map<std::wstring, std::wstring> media;
@@ -55,10 +61,16 @@ void FinishAccountCheck(PlaybackState& session, std::wstring nickname)
     session.accountBusy = false;
     session.accountDeadline = 0;
     session.accountNextCheck = GetTickCount64() + (session.surface == Surface::Login ? 5000 : 60000);
-    if (session.nickname == nickname) return;
+    const bool returnFromLogin = !nickname.empty() && session.surface == Surface::Login;
     session.nickname = std::move(nickname);
     if (g_accountLabel) SetWindowTextW(g_accountLabel, session.nickname.c_str());
+    if (session.playerReady && g_webView) g_webView->PostWebMessageAsJson(session.nickname.empty() ? LR"({"loggedIn":false})" : LR"({"loggedIn":true})");
     LayoutWindow(g_browserWindow.load());
+    if (returnFromLogin)
+    {
+        if (session.loginResume && !session.watch.empty()) OpenPlaybackLink(session.watch);
+        else ReturnToGuide();
+    }
 }
 
 void NavigateAccountCheck(PlaybackState& session)
@@ -153,14 +165,17 @@ void CheckAccount(const std::shared_ptr<PlaybackState>& session)
     }
 }
 
-std::wstring CurrentSource()
+std::wstring SourceOf(ICoreWebView2* view)
 {
     LPWSTR value = nullptr;
-    if (!g_webView || FAILED(g_webView->get_Source(&value))) return {};
+    if (!view || FAILED(view->get_Source(&value))) return {};
     std::wstring result = value ? value : L"";
     CoTaskMemFree(value);
+    if (result.starts_with(kPlayerPage) && result.find(L'#') != std::wstring::npos) result.resize(result.find(L'#'));
     return result;
 }
+
+std::wstring CurrentSource() { return SourceOf(g_webView.Get()); }
 
 std::string ResourceBytes(unsigned id)
 {
@@ -185,6 +200,8 @@ void Respond(PlaybackState& session, ICoreWebView2WebResourceRequestedEventArgs*
 void Invalidate(PlaybackState& session)
 {
     ++session.generation;
+    session.sourcePending.clear();
+    if (session.sourceView) session.sourceView->Stop();
     session.transport.Cancel();
     session.media.clear();
     session.payload.clear();
@@ -194,20 +211,22 @@ void Invalidate(PlaybackState& session)
 
 void PlaybackError(PlaybackState& session, const wchar_t* message)
 {
+    session.sourcePending.clear();
+    if (session.sourceView) session.sourceView->Stop();
     session.stopped = true;
     session.deadline = 0;
     SetBrowserStatus(g_browserWindow.load(), message);
     JsonObject error;
     error.SetNamedValue(L"error", JsonValue::CreateStringValue(message));
     session.payload = error.Stringify();
-    if (session.surface == Surface::Player && CurrentSource() == kPlayerPage)
+    if (CurrentSource() == kPlayerPage && session.playerReady)
     {
         g_webView->PostWebMessageAsJson(error.Stringify().c_str());
     }
-    else if (session.surface == Surface::Official)
+    else if (session.surface == Surface::Official || session.surface == Surface::Player)
     {
         session.surface = Surface::Player;
-        session.pending = kPlayerPage;
+        session.pending = session.returnUrl.empty() ? kPlayerPage : session.returnUrl;
     }
 }
 
@@ -223,14 +242,14 @@ const wchar_t* kCollectSource = LR"JS(
   if (window.__yaozhuCollecting) return;
   window.__yaozhuCollecting = true;
   let attempts = 0;
-  const timer = setInterval(() => {
+  const collect = () => {
     if (++attempts > 60) { clearInterval(timer); return; }
     const info = window.__INITIAL_STATE__?.videoData;
     const response = window.__yaozhuPlaybackResponse ?? window.__playinfo__;
     if (!info || !response) return;
     if (String(info.owner?.mid) !== '1846648930' || response.code !== 0) {
       clearInterval(timer);
-      window.chrome.webview.postMessage('source-error');
+      window.chrome.webview.postMessage(JSON.stringify({ generation: window.__yaozhuGeneration, error: 'source-error' }));
       return;
     }
     const dash = response.data?.dash;
@@ -245,19 +264,22 @@ const wchar_t* kCollectSource = LR"JS(
     clearInterval(timer);
     document.querySelectorAll('video,audio').forEach(element => element.pause());
     window.chrome.webview.postMessage(JSON.stringify({
-      bvid: info.bvid, creator: String(info.owner.mid), part: Number(new URL(location.href).searchParams.get('p') ?? 1),
+      generation: window.__yaozhuGeneration, bvid: info.bvid, creator: String(info.owner.mid), part: Number(new URL(location.href).searchParams.get('p') ?? 1),
       title: String(info.title).slice(0, 300), video, audio: { url: audio.baseUrl ?? audio.base_url }
     }));
-  }, 200);
+  };
+  const timer = setInterval(collect, 200);
+  collect();
 })();
 )JS";
 
 bool ApplySource(PlaybackState& session, const std::wstring& text)
 {
-    if (session.surface != Surface::Official || session.stopped || text.size() > 65536 || CurrentSource() != session.watch) return false;
+    if (session.surface != Surface::Official || session.stopped || text.size() > 65536 || SourceOf(session.sourceView.Get()) != session.watch) return false;
     try
     {
         const auto input = JsonObject::Parse(text);
+        if (input.GetNamedNumber(L"generation") != session.generation) return false;
         PlaybackLink link;
         if (!ParsePlaybackLink(session.watch, link) || input.GetNamedString(L"bvid") != link.bvid
             || input.GetNamedString(L"creator") != L"1846648930" || input.GetNamedNumber(L"part") != 1) return false;
@@ -298,14 +320,77 @@ bool ApplySource(PlaybackState& session, const std::wstring& text)
         audio.SetNamedValue(L"url", JsonValue::CreateStringValue(localAudio));
         output.SetNamedValue(L"video", tracks);
         output.SetNamedValue(L"audio", audio);
+        output.SetNamedValue(L"autoplay", JsonValue::CreateBooleanValue(true));
         session.media = std::move(urls);
         session.payload = output.Stringify();
         session.deadline = 0;
         session.surface = Surface::Player;
-        session.pending = kPlayerPage;
+        if (CurrentSource() == kPlayerPage && session.playerReady)
+            g_webView->PostWebMessageAsJson(session.payload.c_str());
+        else session.pending = session.returnUrl.empty() ? kPlayerPage : session.returnUrl;
+        if (session.sourceView) session.sourceView->Stop();
         return true;
     }
     catch (...) { return false; }
+}
+
+std::string ProjectCatalog(const std::vector<unsigned char>& bytes)
+{
+    const auto input = JsonObject::Parse(winrt::to_hstring(std::string(bytes.begin(), bytes.end())));
+    const auto text = [](JsonObject from, JsonObject to, const wchar_t* key, size_t limit = 2000) {
+        const std::wstring value(from.GetNamedString(key, L""));
+        to.SetNamedValue(key, JsonValue::CreateStringValue(value.substr(0, limit)));
+    };
+    JsonObject output;
+    if (input.HasKey(L"categories"))
+    {
+        JsonArray categories, entries;
+        const auto rows = input.GetNamedArray(L"categories");
+        if (rows.Size() > 500) throw winrt::hresult_invalid_argument();
+        for (const auto& row : rows)
+        {
+            const auto source = row.GetObject();
+            if (CatalogApiUrl(L"/catalog/" + std::wstring(source.GetNamedString(L"category", L""))).empty()) continue;
+            JsonObject item;
+            for (const auto key : {L"category", L"title", L"description"}) text(source, item, key);
+            item.SetNamedValue(L"count", JsonValue::CreateNumberValue(std::clamp(source.GetNamedNumber(L"count", 0), 0.0, 100000.0)));
+            categories.Append(item);
+        }
+        const auto list = input.GetNamedArray(L"entries");
+        if (list.Size() > 5000) throw winrt::hresult_invalid_argument();
+        for (const auto& row : list)
+        {
+            const auto source = row.GetObject();
+            const auto path = L"/catalog/" + std::wstring(source.GetNamedString(L"category", L"")) + L"/" + std::wstring(source.GetNamedString(L"slug", L""));
+            if (CatalogApiUrl(path).empty()) continue;
+            JsonObject item;
+            for (const auto key : {L"category", L"slug", L"title", L"description", L"publishedAt"}) text(source, item, key);
+            entries.Append(item);
+        }
+        output.SetNamedValue(L"categories", categories);
+        output.SetNamedValue(L"entries", entries);
+    }
+    else
+    {
+        for (const auto key : {L"category", L"slug", L"title", L"description"}) text(input, output, key);
+        const auto info = input.GetNamedObject(L"bilibili");
+        JsonObject video;
+        for (const auto key : {L"bvid", L"creatorName", L"publicationTime"}) text(info, video, key, 300);
+        JsonArray parts;
+        const auto rows = info.GetNamedArray(L"parts");
+        if (rows.Size() > 1000) throw winrt::hresult_invalid_argument();
+        for (const auto& row : rows)
+        {
+            const auto source = row.GetObject();
+            JsonObject part;
+            part.SetNamedValue(L"partNo", JsonValue::CreateNumberValue(source.GetNamedNumber(L"partNo")));
+            text(source, part, L"partTitle", 300);
+            parts.Append(part);
+        }
+        video.SetNamedValue(L"parts", parts);
+        output.SetNamedValue(L"bilibili", video);
+    }
+    return winrt::to_string(output.Stringify());
 }
 
 HRESULT HandleResource(PlaybackState& session, ICoreWebView2WebResourceRequestedEventArgs* args)
@@ -322,14 +407,31 @@ HRESULT HandleResource(PlaybackState& session, ICoreWebView2WebResourceRequested
     const bool get = method && std::wstring(method) == L"GET";
     CoTaskMemFree(method);
     if (!get) { unavailable(405); return S_OK; }
-    if (uri == kPlayerPage || uri == std::wstring(kPlayerOrigin) + L"/player.js")
+    if (uri == kPlayerPage || uri == std::wstring(kPlayerOrigin) + L"/player.js" || uri == std::wstring(kPlayerOrigin) + L"/library.js")
     {
         const bool script = uri.ends_with(L".js");
-        const auto bytes = ResourceBytes(script ? IDR_YAOZHU_PLAYER_JS : IDR_YAOZHU_PLAYER_HTML);
+        const auto bytes = ResourceBytes(!script ? IDR_YAOZHU_PLAYER_HTML : uri.ends_with(L"/library.js") ? IDR_YAOZHU_LIBRARY_JS : IDR_YAOZHU_PLAYER_JS);
         const auto headers = std::wstring(L"Cache-Control: no-store\r\nContent-Type: ")
             + (script ? L"text/javascript; charset=utf-8" : L"text/html; charset=utf-8")
-            + L"\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n";
+            + L"\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; media-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n";
         Respond(session, args, bytes.empty() ? 500 : 200, bytes.data(), static_cast<unsigned>(bytes.size()), headers);
+        return S_OK;
+    }
+    if (uri.starts_with(std::wstring(kPlayerOrigin) + L"/catalog") && CurrentSource() == kPlayerPage)
+    {
+        const auto url = CatalogApiUrl(uri.substr(std::size(kPlayerOrigin) - 1));
+        if (url.empty()) { unavailable(404); return S_OK; }
+        if (session.requests.size() >= 8) { unavailable(429); return S_OK; }
+        auto read = std::make_shared<MediaRead>();
+        read->url = url;
+        read->catalog = true;
+        read->generation = session.catalogTransport.Generation();
+        DeferredMedia job;
+        job.args = args;
+        job.read = read;
+        if (FAILED(args->GetDeferral(&job.deferral))) { unavailable(500); return S_OK; }
+        session.requests.push_back(std::move(job));
+        if (!session.catalogTransport.Submit(read)) { read->result.status = 429; read->complete = true; }
         return S_OK;
     }
     if (session.surface != Surface::Player || CurrentSource() != kPlayerPage || session.stopped || !session.media.contains(uri))
@@ -354,6 +456,151 @@ HRESULT HandleResource(PlaybackState& session, ICoreWebView2WebResourceRequested
     if (!session.transport.Submit(read)) { read->result.status = 429; read->complete = true; }
     return S_OK;
 }
+
+HRESULT BindSource(const std::shared_ptr<PlaybackState>& session)
+{
+    std::weak_ptr<PlaybackState> weak = session;
+    auto hr = session->sourceView.As(&session->sourceView2);
+    if (FAILED(hr)) return hr;
+    ComPtr<ICoreWebView2_8> audio;
+    if (SUCCEEDED(session->sourceView.As(&audio))) audio->put_IsMuted(TRUE);
+    hr = session->sourceView->AddScriptToExecuteOnDocumentCreated(
+        LR"JS(new MutationObserver(() => document.querySelectorAll('video,audio').forEach(m => { m.autoplay=false; m.pause(); })).observe(document,{childList:true,subtree:true});)JS", nullptr);
+    if (FAILED(hr)) return hr;
+    hr = session->sourceView->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
+        [weak](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+            const auto session = weak.lock();
+            LPWSTR raw = nullptr;
+            args->get_Uri(&raw);
+            const bool allowed = session && raw && session->surface == Surface::Official && !session->stopped && std::wstring(raw) == session->watch;
+            CoTaskMemFree(raw);
+            if (!allowed) args->put_Cancel(TRUE);
+            return S_OK;
+        }).Get(), &session->sourceStarting);
+    if (FAILED(hr)) return hr;
+    hr = session->sourceView->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>(
+        [](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT { args->put_Handled(TRUE); return S_OK; }
+        ).Get(), &session->sourceWindow);
+    if (FAILED(hr)) return hr;
+    hr = session->sourceView2->add_DOMContentLoaded(Callback<ICoreWebView2DOMContentLoadedEventHandler>(
+        [weak](ICoreWebView2*, ICoreWebView2DOMContentLoadedEventArgs*) -> HRESULT {
+            const auto session = weak.lock();
+            if (!session || session->surface != Surface::Official || session->stopped || SourceOf(session->sourceView.Get()) != session->watch) return S_OK;
+            const auto script = L"window.__yaozhuGeneration=" + std::to_wstring(session->generation) + L";" + kCollectSource;
+            session->sourceView->ExecuteScript(script.c_str(), nullptr);
+            return S_OK;
+        }).Get(), &session->sourceDom);
+    if (FAILED(hr)) return hr;
+    hr = session->sourceView->add_WebMessageReceived(Callback<ICoreWebView2WebMessageReceivedEventHandler>(
+        [weak](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+            const auto session = weak.lock();
+            if (!session || state != session || session->surface != Surface::Official || session->stopped) return S_OK;
+            LPWSTR rawSource = nullptr, rawMessage = nullptr;
+            args->get_Source(&rawSource);
+            args->TryGetWebMessageAsString(&rawMessage);
+            const std::wstring source = rawSource ? rawSource : L"", message = rawMessage ? rawMessage : L"";
+            CoTaskMemFree(rawSource); CoTaskMemFree(rawMessage);
+            if (source != session->watch || SourceOf(session->sourceView.Get()) != session->watch || message.size() > 65536) return S_OK;
+            try
+            {
+                const auto json = JsonObject::Parse(message);
+                if (json.GetNamedNumber(L"generation") != session->generation) return S_OK;
+                if (json.HasKey(L"error")) PlaybackError(*session, L"此视频不在小夭竺范围内，或当前账号没有播放权限。");
+                else if (!ApplySource(*session, message)) PlaybackError(*session, L"视频信息无效，请登录后重试。");
+            }
+            catch (...) { PlaybackError(*session, L"视频信息无效，请登录后重试。"); }
+            return S_OK;
+        }).Get(), &session->sourceMessage);
+    if (FAILED(hr)) return hr;
+    hr = session->sourceView2->add_WebResourceResponseReceived(Callback<ICoreWebView2WebResourceResponseReceivedEventHandler>(
+        [weak](ICoreWebView2*, ICoreWebView2WebResourceResponseReceivedEventArgs* args) -> HRESULT {
+            auto session = weak.lock();
+            if (!session || session->surface != Surface::Official || session->stopped) return S_OK;
+            ComPtr<ICoreWebView2WebResourceRequest> request;
+            args->get_Request(&request);
+            LPWSTR raw = nullptr;
+            if (request) request->get_Uri(&raw);
+            const std::wstring uri = raw ? raw : L"";
+            CoTaskMemFree(raw);
+            if (!uri.starts_with(L"https://api.bilibili.com/x/player/wbi/playurl?")) return S_OK;
+            ComPtr<ICoreWebView2WebResourceResponseView> response;
+            args->get_Response(&response);
+            int status = 0;
+            if (!response || FAILED(response->get_StatusCode(&status)) || status != 200)
+            { PlaybackError(*session, L"官方播放请求失败，请登录后重试。"); return S_OK; }
+            const auto generation = session->generation;
+            response->GetContent(Callback<ICoreWebView2WebResourceResponseViewGetContentCompletedHandler>(
+                [weak, generation](HRESULT result, IStream* stream) -> HRESULT {
+                    auto session = weak.lock();
+                    if (!session || session->generation != generation || session->surface != Surface::Official || session->stopped
+                        || SourceOf(session->sourceView.Get()) != session->watch || FAILED(result) || !stream) return S_OK;
+                    std::string bytes;
+                    char buffer[8192];
+                    ULONG count = 0;
+                    while (SUCCEEDED(stream->Read(buffer, sizeof(buffer), &count)) && count)
+                    {
+                        if (bytes.size() + count > 2 * 1024 * 1024) return S_OK;
+                        bytes.append(buffer, count);
+                    }
+                    try
+                    {
+                        const auto json = JsonObject::Parse(winrt::to_hstring(bytes));
+                        if (json.GetNamedNumber(L"code") != 0) { PlaybackError(*session, L"当前账号没有可用播放轨道。"); return S_OK; }
+                        const auto script = std::wstring(L"window.__yaozhuPlaybackResponse=") + json.Stringify().c_str() + L";";
+                        session->sourceView->ExecuteScript(script.c_str(), nullptr);
+                    }
+                    catch (...) { PlaybackError(*session, L"官方播放数据格式无效。"); }
+                    return S_OK;
+                }).Get());
+            return S_OK;
+        }).Get(), &session->response);
+    if (FAILED(hr)) return hr;
+    return S_OK;
+}
+
+void PrepareSource(const std::shared_ptr<PlaybackState>& session)
+{
+    if (session->sourceView)
+    {
+        const auto uri = std::exchange(session->sourcePending, {});
+        if (FAILED(session->sourceView->Navigate(uri.c_str()))) PlaybackError(*session, L"视频准备失败，请重试。");
+        return;
+    }
+    if (session->sourceCreating) return;
+    session->sourceCreating = true;
+    g_initializationComplete.store(false);
+    std::weak_ptr<PlaybackState> weak = session;
+    const auto hr = session->environment->CreateCoreWebView2Controller(g_browserWindow.load(),
+        Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+            [weak](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
+                struct Guard { ~Guard() { FinishInitialization(); } } guard;
+                const auto session = weak.lock();
+                if (!session || state != session || g_shutdownRequested.load())
+                { if (controller) controller->Close(); return S_OK; }
+                session->sourceCreating = false;
+                if (FAILED(result) || !controller) { PlaybackError(*session, L"无法准备视频，请重试。"); return S_OK; }
+                session->sourceController = controller;
+                controller->put_IsVisible(FALSE);
+                RECT bounds{0, 0, 1000, 600};
+                controller->put_Bounds(bounds);
+                auto hr = controller->get_CoreWebView2(&session->sourceView);
+                if (SUCCEEDED(hr)) hr = BindSource(session);
+                if (FAILED(hr))
+                {
+                    controller->Close();
+                    session->sourceView.Reset(); session->sourceView2.Reset(); session->sourceController.Reset();
+                    PlaybackError(*session, L"视频准备初始化失败，请重试。");
+                }
+                return S_OK;
+            }).Get());
+    if (FAILED(hr))
+    {
+        session->sourceCreating = false;
+        PlaybackError(*session, L"无法准备视频，请重试。");
+        FinishInitialization();
+    }
+}
+
 }
 
 std::wstring ParseBilibiliNickname(const std::wstring& response)
@@ -440,7 +687,10 @@ bool OpenPlaybackLink(const std::wstring& uri)
     Invalidate(*state);
     state->watch = WatchUrl(link);
     state->surface = Surface::Official;
-    state->pending = state->watch;
+    state->sourcePending = state->watch;
+    if (CurrentSource() == kPlayerPage && state->playerReady)
+        g_webView->PostWebMessageAsJson(LR"({"loading":true})");
+    else { state->playerReady = false; state->pending = state->returnUrl.empty() ? kPlayerPage : state->returnUrl; }
     state->deadline = GetTickCount64() + 20000;
     SetBrowserStatus(g_browserWindow.load(), L"小夭竺宝典 - 正在准备视频");
     return true;
@@ -451,7 +701,9 @@ void ReturnToGuide()
     if (!state) return;
     Invalidate(*state);
     state->surface = Surface::Guide;
-    state->pending = state->guide.empty() ? state->home : state->guide;
+    if (CurrentSource() == kPlayerPage && state->playerReady)
+        g_webView->PostWebMessageAsJson(LR"({"view":"guide"})");
+    else { state->playerReady = false; state->pending = state->returnUrl.empty() ? kPlayerPage : state->returnUrl; }
     state->accountNextCheck = 0;
     SetBrowserStatus(g_browserWindow.load(), kAddonDisplayName);
 }
@@ -460,10 +712,16 @@ void LoginToBilibili()
 {
     if (!state) return;
     if (!state->nickname.empty()) return;
+    state->loginResume = state->surface == Surface::Official || state->surface == Surface::Player;
+    LPWSTR raw = nullptr;
+    if (g_webView && SUCCEEDED(g_webView->get_Source(&raw)) && raw && std::wstring(raw).starts_with(kPlayerPage)) state->returnUrl = raw;
+    CoTaskMemFree(raw);
     Invalidate(*state);
+    state->playerReady = false;
+    state->accountNextCheck = 0;
     state->surface = Surface::Login;
     state->pending = kLoginPage;
-    SetBrowserStatus(g_browserWindow.load(), L"小夭竺宝典 - 登录后点击“播放”重试当前视频");
+    SetBrowserStatus(g_browserWindow.load(), L"小夭竺宝典 - 登录成功后自动返回");
 }
 
 void RetryPlayback()
@@ -477,6 +735,7 @@ void TickPlayback()
     if (!state || g_shutdownRequested.load()) return;
     auto session = state;
     const auto now = GetTickCount64();
+    if (!session->sourcePending.empty() && !session->stopped && g_initializationComplete.load()) PrepareSource(session);
     if (session->accountBusy && now > session->accountDeadline)
     {
         ++session->accountEpoch;
@@ -488,6 +747,20 @@ void TickPlayback()
     {
         if (!it->read->complete) { ++it; continue; }
         const auto& read = *it->read;
+        if (read.catalog)
+        {
+            std::string json;
+            auto code = read.result.status;
+            if (code == 200)
+            {
+                try { json = ProjectCatalog(read.result.bytes); }
+                catch (...) { code = 502; }
+            }
+            Respond(*session, it->args.Get(), code, json.data(), static_cast<unsigned>(json.size()), L"Content-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n");
+            it->deferral->Complete();
+            it = session->requests.erase(it);
+            continue;
+        }
         const bool stale = read.generation != session->transport.Generation();
         const auto code = stale ? 410 : read.result.status;
         const auto headers = code == 206 ? L"Content-Type: video/mp4\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nContent-Range: " + read.result.contentRange + L"\r\n" : L"Cache-Control: no-store\r\n";
@@ -516,11 +789,10 @@ HRESULT InitializePlayback(ICoreWebView2Environment* environment, const std::wst
     catch (...) { return E_OUTOFMEMORY; }
     auto session = state;
     session->environment = environment;
-    session->home = session->guide = home;
+    session->home = session->guide = kPlayerPage;
+    (void)home;
     std::weak_ptr<PlaybackState> weak = session;
-    HRESULT hr = g_webView.As(&session->webView2);
-    if (FAILED(hr)) return hr;
-    hr = g_webView->AddWebResourceRequestedFilter(L"https://yaozhu-player.invalid/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    HRESULT hr = g_webView->AddWebResourceRequestedFilter(L"https://yaozhu-player.invalid/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
     if (FAILED(hr)) return hr;
     hr = g_webView->add_WebResourceRequested(Callback<ICoreWebView2WebResourceRequestedEventHandler>(
         [weak](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
@@ -549,8 +821,7 @@ HRESULT InitializePlayback(ICoreWebView2Environment* environment, const std::wst
             args->get_Uri(&raw);
             const std::wstring uri = raw ? raw : L"";
             CoTaskMemFree(raw);
-            if (uri == kPlayerPage && session->surface == Surface::Player) return S_OK;
-            if (uri == session->watch && session->surface == Surface::Official) return S_OK;
+            if (uri == kPlayerPage || uri.starts_with(std::wstring(kPlayerPage) + L"#")) return S_OK;
             PlaybackLink link;
             if (ParsePlaybackLink(uri, link)) { args->put_Cancel(TRUE); OpenPlaybackLink(uri); return S_OK; }
             if (session->surface != Surface::Login)
@@ -567,8 +838,7 @@ HRESULT InitializePlayback(ICoreWebView2Environment* environment, const std::wst
             if (!session) return S_OK;
             BOOL success = FALSE;
             args->get_IsSuccess(&success);
-            if (session->surface == Surface::Official && success && CurrentSource() == session->watch)
-                g_webView->ExecuteScript(kCollectSource, nullptr);
+            (void)success;
             if (session->surface == Surface::Login) session->accountNextCheck = 0;
             return S_OK;
         }).Get(), &session->completed);
@@ -582,61 +852,23 @@ HRESULT InitializePlayback(ICoreWebView2Environment* environment, const std::wst
             args->TryGetWebMessageAsString(&rawMessage);
             const std::wstring source = rawSource ? rawSource : L"", message = rawMessage ? rawMessage : L"";
             CoTaskMemFree(rawSource); CoTaskMemFree(rawMessage);
-            if (source == kPlayerPage && CurrentSource() == kPlayerPage && session->surface == Surface::Player)
+            if ((source == kPlayerPage || source.starts_with(std::wstring(kPlayerPage) + L"#")) && CurrentSource() == kPlayerPage)
             {
-                if (message == L"ready" && !session->payload.empty()) g_webView->PostWebMessageAsJson(session->payload.c_str());
-            }
-            else if (source == session->watch && CurrentSource() == session->watch && session->surface == Surface::Official)
-            {
-                if (message == L"source-error") PlaybackError(*session, L"此视频不在小夭竺范围内，或当前账号没有播放权限。");
-                else if (!ApplySource(*session, message)) PlaybackError(*session, L"视频信息无效，请登录后重试。");
+                if (message == L"ready")
+                {
+                    session->playerReady = true;
+                    g_webView->PostWebMessageAsJson(session->nickname.empty() ? LR"({"loggedIn":false})" : LR"({"loggedIn":true})");
+                    if (!session->payload.empty()) g_webView->PostWebMessageAsJson(session->payload.c_str());
+                    else if (session->surface == Surface::Official) g_webView->PostWebMessageAsJson(LR"({"loading":true})");
+                }
+                else if (message == L"guide") ReturnToGuide();
+                else if (message == L"login") LoginToBilibili();
+                else if (message.starts_with(L"play:")) OpenPlaybackLink(L"https://www.bilibili.com/video/" + message.substr(5) + L"/?p=1");
             }
             return S_OK;
         }).Get(), &session->message);
     if (FAILED(hr)) return hr;
-    hr = session->webView2->add_WebResourceResponseReceived(Callback<ICoreWebView2WebResourceResponseReceivedEventHandler>(
-        [weak](ICoreWebView2*, ICoreWebView2WebResourceResponseReceivedEventArgs* args) -> HRESULT {
-            auto session = weak.lock();
-            if (!session || session->surface != Surface::Official || session->stopped) return S_OK;
-            ComPtr<ICoreWebView2WebResourceRequest> request;
-            args->get_Request(&request);
-            LPWSTR raw = nullptr;
-            if (request) request->get_Uri(&raw);
-            const std::wstring uri = raw ? raw : L"";
-            CoTaskMemFree(raw);
-            if (!uri.starts_with(L"https://api.bilibili.com/x/player/wbi/playurl?")) return S_OK;
-            ComPtr<ICoreWebView2WebResourceResponseView> response;
-            args->get_Response(&response);
-            int status = 0;
-            if (!response || FAILED(response->get_StatusCode(&status)) || status != 200)
-            { PlaybackError(*session, L"官方播放请求失败，请登录后重试。"); return S_OK; }
-            const auto generation = session->generation;
-            response->GetContent(Callback<ICoreWebView2WebResourceResponseViewGetContentCompletedHandler>(
-                [weak, generation](HRESULT result, IStream* stream) -> HRESULT {
-                    auto session = weak.lock();
-                    if (!session || session->generation != generation || session->surface != Surface::Official || session->stopped
-                        || CurrentSource() != session->watch || FAILED(result) || !stream) return S_OK;
-                    std::string bytes;
-                    char buffer[8192];
-                    ULONG count = 0;
-                    while (SUCCEEDED(stream->Read(buffer, sizeof(buffer), &count)) && count)
-                    {
-                        if (bytes.size() + count > 2 * 1024 * 1024) return S_OK;
-                        bytes.append(buffer, count);
-                    }
-                    try
-                    {
-                        const auto json = JsonObject::Parse(winrt::to_hstring(bytes));
-                        if (json.GetNamedNumber(L"code") != 0) { PlaybackError(*session, L"当前账号没有可用播放轨道。"); return S_OK; }
-                        const auto script = std::wstring(L"window.__yaozhuPlaybackResponse=") + json.Stringify().c_str() + L";";
-                        g_webView->ExecuteScript(script.c_str(), nullptr);
-                    }
-                    catch (...) { PlaybackError(*session, L"官方播放数据格式无效。"); }
-                    return S_OK;
-                }).Get());
-            return S_OK;
-        }).Get(), &session->response);
-    if (FAILED(hr)) return hr;
+
     return SetTimer(g_browserWindow.load(), kPlaybackTimer, 50, nullptr) ? S_OK : E_FAIL;
 }
 
@@ -663,7 +895,20 @@ void ClosePlayback()
         g_webView->remove_WebResourceRequested(session->resource);
         g_webView->RemoveWebResourceRequestedFilter(L"https://yaozhu-player.invalid/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
     }
-    if (session->webView2) session->webView2->remove_WebResourceResponseReceived(session->response);
+    if (session->sourceView)
+    {
+        session->sourceView->remove_NavigationStarting(session->sourceStarting);
+        session->sourceView->remove_WebMessageReceived(session->sourceMessage);
+        session->sourceView->remove_NewWindowRequested(session->sourceWindow);
+    }
+    if (session->sourceView2)
+    {
+        session->sourceView2->remove_DOMContentLoaded(session->sourceDom);
+        session->sourceView2->remove_WebResourceResponseReceived(session->response);
+    }
+    if (session->sourceController) session->sourceController->Close();
+    session->sourceView.Reset(); session->sourceView2.Reset(); session->sourceController.Reset();
+    session->catalogTransport.Stop();
     session->transport.Stop();
     for (auto& request : session->requests)
     {

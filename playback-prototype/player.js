@@ -34,6 +34,15 @@ function fail(message) {
   show(message)
 }
 
+function stop() {
+  generation++
+  phase = 'idle'
+  pause()
+  toggle.disabled = true
+  quality.disabled = true
+  for (const element of [video, audio]) { element.removeAttribute('src'); element.load() }
+}
+
 async function play() {
   if (phase !== 'ready' || starting) return
   const version = generation
@@ -198,6 +207,7 @@ setInterval(() => {
 window.yaozhuPlayer = {
   load,
   pause,
+  stop,
   snapshot: () => ({
     phase, wanted, buffering, seeking, corrections,
     selected: Number(quality.value),
@@ -215,11 +225,12 @@ window.yaozhuPlayer = {
 // only session-local media aliases; signed CDN URLs never enter this page.
 if (window.chrome?.webview) {
   window.chrome.webview.addEventListener('message', event => {
+    window.dispatchEvent(new CustomEvent('yaozhu-native', { detail: event.data }))
+    if (event.data?.view === 'guide') { stop(); return }
+    if (event.data?.loading) { stop(); phase = 'loading'; show('正在准备视频…'); return }
     if (event.data?.error) { fail(event.data.error); return }
     const payload = event.data
-    if (payload?.video?.length && payload.audio) void load(payload, payload.video[0].quality)
+    if (payload?.video?.length && payload.audio) void load(payload, payload.video[0].quality, 0, payload.autoplay === true)
   })
   document.title = '小夭竺宝典'
-  document.querySelector('header .muted').textContent = '视频播放'
-  window.chrome.webview.postMessage('ready')
 }

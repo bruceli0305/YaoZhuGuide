@@ -111,6 +111,7 @@
     <ClInclude Include="BrowserMediaTransport.h" />
     <None Include="playback-prototype\player.html" />
     <None Include="playback-prototype\player.js" />
+    <None Include="playback-prototype\library.js" />
     <ClInclude Include="resource.h" />
     <ResourceCompile Include="YaoZhuGuide.rc" />
     <None Include="YaoZhuGuide.ini" />

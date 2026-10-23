@@ -24,9 +24,12 @@ struct MediaRead
     uint64_t end = 0;
     std::wstring url;
     std::wstring referer;
+    bool catalog = false;
     MediaBytes result;
     std::atomic_bool complete = false;
 };
+
+std::wstring CatalogApiUrl(const std::wstring& localPath);
 
 class MediaTransport
 {

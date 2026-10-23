@@ -1,5 +1,6 @@
 // Run from the addon directory; see README.md for the build command.
 #include "../YaoZhuGuide.cpp"
+#include "../BrowserMediaTransport.h"
 #include <cassert>
 #include <cstdio>
 #include <fstream>
@@ -19,6 +20,11 @@ int main()
         assert(ParseBilibiliNickname(invalid).empty());
     assert(ParseBilibiliNickname(L"{\"code\":0,\"data\":{\"isLogin\":true,\"uname\":\"" + std::wstring(65, L'x') + L"\"}}").empty());
     assert(ParseBilibiliNickname(std::wstring(65537, L'x')).empty());
+    assert(CatalogApiUrl(L"/catalog") == L"https://v2.gw2.org.cn/api/internal/content/guides?topic=bilibili");
+    assert(CatalogApiUrl(L"/catalog/bilibili-1846648930-c-1501296").ends_with(L"?category=bilibili-1846648930-c-1501296"));
+    assert(CatalogApiUrl(L"/catalog/bilibili-1846648930-c-1501296/bilibili-bv1mvee6cego").ends_with(L"/bilibili-bv1mvee6cego"));
+    for (const auto* invalid : {L"/catalog/../guides", L"/catalog/bilibili-1-c-1", L"/catalog/bilibili-1846648930-c-1?x=1",
+        L"/catalog/bilibili-1846648930-c-1/bilibili-bv1mvee6cego/other", L"/catalog?url=https://evil"}) assert(CatalogApiUrl(invalid).empty());
     PlaybackLink link;
     assert(ParsePlaybackLink(L"https://player.bilibili.com/player.html?bvid=BV1mVee6cEgo&p=1&autoplay=0", link));
     assert(link.bvid == L"BV1mVee6cEgo" && link.part == 1);
@@ -61,6 +67,7 @@ int main()
     assert(std::memcmp(bytes, original.data(), original.size()) == 0);
 
     for (const auto& asset : {std::pair{IDR_YAOZHU_PLAYER_HTML, "playback-prototype/player.html"},
+                             std::pair{IDR_YAOZHU_LIBRARY_JS, "playback-prototype/library.js"},
                              std::pair{IDR_YAOZHU_PLAYER_JS, "playback-prototype/player.js"}})
     {
         const auto embedded = FindResourceW(g_module, MAKEINTRESOURCEW(asset.first), RT_RCDATA);
@@ -129,7 +136,7 @@ int main()
     const auto definition = liveDefinition();
     assert(definition->Signature == 0xEA4022D7u);
     assert(definition->Version.Major == 1 && definition->Version.Minor == 1
-        && definition->Version.Build == 0);
+        && definition->Version.Build == 1);
     FreeLibrary(liveModule);
     CoUninitialize();
     std::puts("PASS: playback, account, embedded resources, config migration and production signature/version");

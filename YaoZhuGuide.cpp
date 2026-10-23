@@ -2009,7 +2009,7 @@ HRESULT InitializeWebView(HWND window, const std::wstring& url)
                                 return S_OK;
                             }
 
-                            hr = g_webView->Navigate(url.c_str());
+                            hr = g_webView->Navigate(L"https://yaozhu-player.invalid/");
                             if (FAILED(hr))
                             {
                                 LogHresult(L"页面导航", hr);
@@ -2301,7 +2301,7 @@ extern "C" __declspec(dllexport) AddonDefinition_t* GetAddonDef()
         0xEA4022D7u,
         kNexusApiVersion,
         "小夭竺宝典",
-        {1, 1, 0, 0},
+        {1, 1, 1, 0},
         "协同学院",
         "【激战2的小夭竺】视频攻略大全",
         AddonLoad,

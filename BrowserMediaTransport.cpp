@@ -54,6 +54,24 @@ bool ParseMediaRange(const std::wstring& header, uint64_t& start, uint64_t& end)
     return true;
 }
 
+std::wstring CatalogApiUrl(const std::wstring& path)
+{
+    constexpr wchar_t base[] = L"https://v2.gw2.org.cn/api/internal/content/guides";
+    if (path == L"/catalog") return std::wstring(base) + L"?topic=bilibili";
+    if (!path.starts_with(L"/catalog/")) return {};
+    const auto parts = path.substr(9);
+    const auto slash = parts.find(L'/');
+    const auto category = parts.substr(0, slash);
+    const std::wstring prefix = L"bilibili-1846648930-c-";
+    if (!category.starts_with(prefix) || category.size() <= prefix.size() || category.size() > prefix.size() + 20) return {};
+    for (size_t i = prefix.size(); i < category.size(); ++i) if (category[i] < L'0' || category[i] > L'9') return {};
+    if (slash == std::wstring::npos) return std::wstring(base) + L"?category=" + category;
+    const auto slug = parts.substr(slash + 1);
+    if (!slug.starts_with(L"bilibili-bv") || slug.size() != 21) return {};
+    for (const auto ch : slug) if (!((ch >= L'a' && ch <= L'z') || (ch >= L'0' && ch <= L'9') || ch == L'-')) return {};
+    return std::wstring(base) + L"/" + category + L"/" + slug;
+}
+
 MediaTransport::MediaTransport()
 {
     try { for (int index = 0; index < 2; ++index) m_workers.emplace_back([this] { Run(); }); }
@@ -111,7 +129,12 @@ MediaBytes MediaTransport::Fetch(const MediaRead& read)
     MediaBytes result;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
     const auto cancelled = [&] { return read.generation != Generation() || std::chrono::steady_clock::now() > deadline; };
-    if (cancelled() || !IsPlaybackMediaUrl(read.url)) return result;
+    const auto catalogPath = read.url.starts_with(L"https://v2.gw2.org.cn/api/internal/content/guides")
+        ? read.url.substr(std::wstring(L"https://v2.gw2.org.cn/api/internal/content/guides").size()) : L"invalid";
+    const bool allowedCatalog = read.url == CatalogApiUrl(L"/catalog")
+        || (catalogPath.starts_with(L"?category=") && read.url == CatalogApiUrl(L"/catalog/" + catalogPath.substr(10)))
+        || (catalogPath.starts_with(L"/") && read.url == CatalogApiUrl(L"/catalog" + catalogPath));
+    if (cancelled() || (read.catalog ? !allowedCatalog : !IsPlaybackMediaUrl(read.url))) return result;
     URL_COMPONENTS parts{sizeof(parts)};
     parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength = static_cast<DWORD>(-1);
     if (!WinHttpCrackUrl(read.url.c_str(), 0, 0, &parts)) return result;
@@ -127,11 +150,30 @@ MediaBytes MediaTransport::Fetch(const MediaRead& read)
     if (!request.value) return result;
     DWORD disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS;
     if (!WinHttpSetOption(request.value, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled))) return result;
-    const std::wstring headers = L"Range: bytes=" + std::to_wstring(read.start) + L"-" + std::to_wstring(read.end) + L"\r\n";
+    const std::wstring headers = read.catalog ? L"Accept: application/json\r\nCache-Control: no-cache\r\n"
+        : L"Range: bytes=" + std::to_wstring(read.start) + L"-" + std::to_wstring(read.end) + L"\r\n";
     if (cancelled() || !WinHttpSendRequest(request.value, headers.c_str(), static_cast<DWORD>(headers.size()), nullptr, 0, 0, 0)
         || cancelled() || !WinHttpReceiveResponse(request.value, nullptr)) return result;
     DWORD status = 0, size = sizeof(status);
     if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &size, nullptr)) return result;
+    if (read.catalog)
+    {
+        if (status != 200) { result.status = status == 404 ? 404 : 502; return result; }
+        wchar_t contentType[128]{};
+        size = sizeof(contentType);
+        if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_CONTENT_TYPE, nullptr, contentType, &size, nullptr)
+            || !std::wstring(contentType).starts_with(L"application/json")) return result;
+        char buffer[8192];
+        DWORD received = 0;
+        while (!cancelled())
+        {
+            if (!WinHttpReadData(request.value, buffer, sizeof(buffer), &received)) return {};
+            if (!received) { result.status = 200; return result; }
+            if (result.bytes.size() + received > 2 * 1024 * 1024) return {};
+            result.bytes.insert(result.bytes.end(), buffer, buffer + received);
+        }
+        return {};
+    }
     if (status != 206) { result.status = status == 403 || status == 401 ? 403 : 502; return result; }
     wchar_t contentRange[128]{};
     size = sizeof(contentRange);

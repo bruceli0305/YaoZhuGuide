@@ -1,5 +1,7 @@
 # 高清播放与账号昵称（1.1.0）
 
+1.1.1 的主窗口、目录与详情以[内嵌目录](embedded-library.md)为准，原官方来源导航已迁移到隐藏页面；下文保留早期 1.1.0 验证证据。
+
 ## 实现
 
 保留独立仓库原有 Nexus 签名 `0xEA4022D7`、诊断日志、崩溃处理、Runtime 缺失提示与旧版默认 INI 地址迁移。`YaoZhuGuide.cpp` 继续负责窗口和插件入口，新增 `BrowserPlayback` 与 `BrowserMediaTransport`；未替换既有恢复流程。
