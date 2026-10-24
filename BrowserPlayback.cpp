@@ -4,6 +4,7 @@
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <shlwapi.h>
+#include <shellapi.h>
 #include <vector>
 #include <map>
 #include <memory>
@@ -41,7 +42,7 @@ struct PlaybackState
     std::vector<DeferredMedia> requests;
     std::map<std::wstring, std::wstring> media;
     std::wstring home, guide, watch, pending, payload;
-    uint64_t generation = 0;
+    uint64_t generation = 0, mediaEpoch = 0;
     ULONGLONG deadline = 0;
     Surface surface = Surface::Guide;
     bool stopped = false;
@@ -56,6 +57,15 @@ struct PlaybackState
 };
 std::shared_ptr<PlaybackState> state;
 
+void PostAccountState(const PlaybackState& session)
+{
+    if (!g_webView) return;
+    JsonObject data;
+    data.SetNamedValue(L"loggedIn", JsonValue::CreateBooleanValue(!session.nickname.empty()));
+    data.SetNamedValue(L"nickname", JsonValue::CreateStringValue(session.nickname));
+    g_webView->PostWebMessageAsJson(data.Stringify().c_str());
+}
+
 void FinishAccountCheck(PlaybackState& session, std::wstring nickname)
 {
     session.accountBusy = false;
@@ -64,7 +74,7 @@ void FinishAccountCheck(PlaybackState& session, std::wstring nickname)
     const bool returnFromLogin = !nickname.empty() && session.surface == Surface::Login;
     session.nickname = std::move(nickname);
     if (g_accountLabel) SetWindowTextW(g_accountLabel, session.nickname.c_str());
-    if (session.playerReady && g_webView) g_webView->PostWebMessageAsJson(session.nickname.empty() ? LR"({"loggedIn":false})" : LR"({"loggedIn":true})");
+    if (session.playerReady) PostAccountState(session);
     LayoutWindow(g_browserWindow.load());
     if (returnFromLogin)
     {
@@ -177,6 +187,43 @@ std::wstring SourceOf(ICoreWebView2* view)
 
 std::wstring CurrentSource() { return SourceOf(g_webView.Get()); }
 
+void PostWindowState()
+{
+    if (!g_webView) return;
+    JsonObject data;
+    data.SetNamedValue(L"windowOpacity", JsonValue::CreateNumberValue(g_opacityPercent.load()));
+    data.SetNamedValue(L"windowMaximized", JsonValue::CreateBooleanValue(IsZoomed(g_browserWindow.load()) != FALSE));
+    g_webView->PostWebMessageAsJson(data.Stringify().c_str());
+}
+
+void HandleWindowMessage(const std::wstring& message)
+{
+    const HWND window = g_browserWindow.load();
+    if (!window || !IsWindow(window)) return;
+    if (message == L"window:close") { PostMessageW(window, WM_CLOSE, 0, 0); return; }
+    if (message == L"window:minimize") { ShowWindow(window, SW_MINIMIZE); return; }
+    if (message == L"window:maximize") ShowWindow(window, IsZoomed(window) ? SW_RESTORE : SW_MAXIMIZE);
+    else if (message == L"window:drag")
+    {
+        ReleaseCapture();
+        PostMessageW(window, WM_NCLBUTTONDOWN, HTCAPTION, GetMessagePos());
+        return;
+    }
+    else if (message.starts_with(L"window:opacity:"))
+    {
+        const auto value = message.substr(15);
+        if (value.empty() || value.size() > 3) return;
+        int opacity = 0;
+        for (const auto digit : value) { if (digit < L'0' || digit > L'9') return; opacity = opacity * 10 + digit - L'0'; }
+        if (opacity < 30 || opacity > 100) return;
+        ApplyWindowOpacity(window, opacity);
+    }
+    else if (message == L"window:save-opacity") PersistConfiguredOpacity();
+    else if (message != L"window:ready") return;
+    PostWindowState();
+}
+
+
 std::string ResourceBytes(unsigned id)
 {
     const auto resource = FindResourceW(g_module, MAKEINTRESOURCEW(id), RT_RCDATA);
@@ -204,6 +251,7 @@ void Invalidate(PlaybackState& session)
     if (session.sourceView) session.sourceView->Stop();
     session.transport.Cancel();
     session.media.clear();
+    session.mediaEpoch = 0;
     session.payload.clear();
     session.deadline = 0;
     session.stopped = false;
@@ -434,8 +482,38 @@ HRESULT HandleResource(PlaybackState& session, ICoreWebView2WebResourceRequested
         if (!session.catalogTransport.Submit(read)) { read->result.status = 429; read->complete = true; }
         return S_OK;
     }
-    if (session.surface != Surface::Player || CurrentSource() != kPlayerPage || session.stopped || !session.media.contains(uri))
+    std::wstring mediaUri = uri;
+    uint64_t epoch = 0;
+    const auto query = uri.find(L"?epoch=");
+    if (query != std::wstring::npos)
+    {
+        const auto value = uri.substr(query + 7);
+        if (value.empty() || value.size() > 10) { unavailable(404); return S_OK; }
+        for (const auto digit : value)
+        {
+            if (digit < L'0' || digit > L'9') { unavailable(404); return S_OK; }
+            epoch = epoch * 10 + digit - L'0';
+        }
+        if (!epoch || epoch > 1000000000) { unavailable(404); return S_OK; }
+        mediaUri.resize(query);
+    }
+    if (session.surface != Surface::Player || CurrentSource() != kPlayerPage || session.stopped || !session.media.contains(mediaUri))
     { unavailable(404); return S_OK; }
+    if (epoch < session.mediaEpoch) { unavailable(410); return S_OK; }
+    if (epoch > session.mediaEpoch)
+    {
+        // Both tracks share a reload epoch. Retire obsolete ranges before the
+        // new media load competes for the bounded queue; catalog reads survive.
+        session.transport.Cancel();
+        session.mediaEpoch = epoch;
+        for (auto it = session.requests.begin(); it != session.requests.end(); )
+        {
+            if (it->read->catalog) { ++it; continue; }
+            Respond(session, it->args.Get(), 410, nullptr, 0, L"Cache-Control: no-store\r\n");
+            it->deferral->Complete();
+            it = session.requests.erase(it);
+        }
+    }
     if (session.requests.size() >= 8) { unavailable(429); return S_OK; }
     ComPtr<ICoreWebView2HttpRequestHeaders> headers;
     request->get_Headers(&headers);
@@ -445,7 +523,7 @@ HRESULT HandleResource(PlaybackState& session, ICoreWebView2WebResourceRequested
     const bool valid = ParseMediaRange(range ? range : L"bytes=0-", read->start, read->end);
     CoTaskMemFree(range);
     if (!valid) { unavailable(416); return S_OK; }
-    read->url = session.media.at(uri);
+    read->url = session.media.at(mediaUri);
     read->referer = session.watch;
     read->generation = session.transport.Generation();
     DeferredMedia job;
@@ -671,11 +749,37 @@ bool ParsePlaybackLink(const std::wstring& uri, PlaybackLink& link)
     return true;
 }
 
+bool IsBilibiliLoginUrl(const std::wstring& uri)
+{
+    for (const auto* page : {L"https://passport.bilibili.com/login", L"https://passport.bilibili.com/login/",
+        L"https://passport.bilibili.com/pc/passport/login", L"https://passport.bilibili.com/pc/passport/login/"})
+    {
+        if (uri == page || uri.starts_with(std::wstring(page) + L"?") || uri.starts_with(std::wstring(page) + L"#")) return true;
+    }
+    return false;
+}
+
+namespace
+{
+void OpenLoginAgreement(const std::wstring& uri)
+{
+    for (const auto* page : {L"https://www.bilibili.com/protocal/licence.html", L"https://www.bilibili.com/blackboard/privacy-pc.html"})
+        if (uri == page || uri.starts_with(std::wstring(page) + L"#"))
+        { ShellExecuteW(nullptr, L"open", uri.c_str(), nullptr, nullptr, SW_SHOWNORMAL); return; }
+}
+}
+
+bool HandleBilibiliLoginPopup(const std::wstring& uri)
+{
+    if (!state || state->surface != Surface::Login) return false;
+    OpenLoginAgreement(uri);
+    return true;
+}
+
 bool OpenPlaybackLink(const std::wstring& uri)
 {
     if (!state || g_shutdownRequested.load()) return false;
-    if (uri == kLoginPage || uri.starts_with(std::wstring(kLoginPage) + L"?")
-        || uri.starts_with(L"https://passport.bilibili.com/pc/passport/login/"))
+    if (IsBilibiliLoginUrl(uri))
     {
         LoginToBilibili();
         return true;
@@ -763,15 +867,30 @@ void TickPlayback()
         }
         const bool stale = read.generation != session->transport.Generation();
         const auto code = stale ? 410 : read.result.status;
-        const auto headers = code == 206 ? L"Content-Type: video/mp4\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nContent-Range: " + read.result.contentRange + L"\r\n" : L"Cache-Control: no-store\r\n";
+        auto headers = code == 206 ? L"Content-Type: video/mp4\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nContent-Range: " + read.result.contentRange + L"\r\n" : L"Cache-Control: no-store\r\n";
+        if (!stale && code != 206)
+        {
+            const auto diagnostic = std::wstring(L"media-read failure=") + winrt::to_hstring(std::string_view(read.result.failure)).c_str()
+                + L" mapped=" + std::to_wstring(code) + L" upstream=" + std::to_wstring(read.result.upstreamStatus)
+                + L" win32=" + std::to_wstring(read.result.nativeError) + L" elapsedMs=" + std::to_wstring(read.result.elapsedMs)
+                + L" transferred=" + std::to_wstring(read.result.transferred);
+            LogPlaybackDiagnostic(diagnostic.c_str());
+            headers += std::wstring(L"X-YaoZhu-Failure: ") + winrt::to_hstring(std::string_view(read.result.failure)).c_str() + std::wstring(L"\r\n")
+                + L"X-YaoZhu-Win32: " + std::to_wstring(read.result.nativeError) + L"\r\n"
+                + L"X-YaoZhu-Upstream: " + std::to_wstring(read.result.upstreamStatus) + L"\r\n"
+                + L"X-YaoZhu-Elapsed-Ms: " + std::to_wstring(read.result.elapsedMs) + L"\r\n"
+                + L"X-YaoZhu-Transferred: " + std::to_wstring(read.result.transferred) + L"\r\n";
+        }
         Respond(*session, it->args.Get(), code, code == 206 ? read.result.bytes.data() : nullptr,
             code == 206 ? static_cast<unsigned>(read.result.bytes.size()) : 0, headers);
         it->deferral->Complete();
         it = session->requests.erase(it);
-        if (!stale && code != 206 && code != 429)
+        // Temporary range failures are surfaced to the media element so a
+        // recent seek can recover once. Permission failures still stop here.
+        if (!stale && code == 403)
         {
             session->transport.Cancel();
-            PlaybackError(*session, L"视频读取失败，请点击“播放”重试；账号未登录时请先登录。");
+            PlaybackError(*session, L"视频权限已失效，请重新登录后加载视频。");
         }
     }
     if (!session->pending.empty())
@@ -792,7 +911,12 @@ HRESULT InitializePlayback(ICoreWebView2Environment* environment, const std::wst
     session->home = session->guide = kPlayerPage;
     (void)home;
     std::weak_ptr<PlaybackState> weak = session;
-    HRESULT hr = g_webView->AddWebResourceRequestedFilter(L"https://yaozhu-player.invalid/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    const auto windowScript = ResourceBytes(IDR_YAOZHU_WINDOW_JS);
+    const auto loginScript = windowScript + "\n" + ResourceBytes(IDR_YAOZHU_LOGIN_JS);
+    if (windowScript.empty() || loginScript.size() <= windowScript.size() + 1) return E_FAIL;
+    HRESULT hr = g_webView->AddScriptToExecuteOnDocumentCreated(winrt::to_hstring(loginScript).c_str(), nullptr);
+    if (FAILED(hr)) return hr;
+    hr = g_webView->AddWebResourceRequestedFilter(L"https://yaozhu-player.invalid/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
     if (FAILED(hr)) return hr;
     hr = g_webView->add_WebResourceRequested(Callback<ICoreWebView2WebResourceRequestedEventHandler>(
         [weak](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
@@ -821,6 +945,13 @@ HRESULT InitializePlayback(ICoreWebView2Environment* environment, const std::wst
             args->get_Uri(&raw);
             const std::wstring uri = raw ? raw : L"";
             CoTaskMemFree(raw);
+            if (session->surface == Surface::Login && !IsBilibiliLoginUrl(uri))
+            {
+                args->put_Cancel(TRUE);
+                session->accountNextCheck = 0;
+                OpenLoginAgreement(uri);
+                return S_OK;
+            }
             if (uri == kPlayerPage || uri.starts_with(std::wstring(kPlayerPage) + L"#")) return S_OK;
             PlaybackLink link;
             if (ParsePlaybackLink(uri, link)) { args->put_Cancel(TRUE); OpenPlaybackLink(uri); return S_OK; }
@@ -852,17 +983,32 @@ HRESULT InitializePlayback(ICoreWebView2Environment* environment, const std::wst
             args->TryGetWebMessageAsString(&rawMessage);
             const std::wstring source = rawSource ? rawSource : L"", message = rawMessage ? rawMessage : L"";
             CoTaskMemFree(rawSource); CoTaskMemFree(rawMessage);
-            if ((source == kPlayerPage || source.starts_with(std::wstring(kPlayerPage) + L"#")) && CurrentSource() == kPlayerPage)
+            const bool ownPage = (source == kPlayerPage || source.starts_with(std::wstring(kPlayerPage) + L"#")) && CurrentSource() == kPlayerPage;
+            const bool officialLogin = session->surface == Surface::Login && IsBilibiliLoginUrl(source) && IsBilibiliLoginUrl(CurrentSource());
+            if ((ownPage || officialLogin) && message.starts_with(L"window:")) { HandleWindowMessage(message); return S_OK; }
+            if (officialLogin && message == L"guide") { ReturnToGuide(); return S_OK; }
+            if (ownPage)
             {
                 if (message == L"ready")
                 {
                     session->playerReady = true;
-                    g_webView->PostWebMessageAsJson(session->nickname.empty() ? LR"({"loggedIn":false})" : LR"({"loggedIn":true})");
+                    PostAccountState(*session);
                     if (!session->payload.empty()) g_webView->PostWebMessageAsJson(session->payload.c_str());
                     else if (session->surface == Surface::Official) g_webView->PostWebMessageAsJson(LR"({"loading":true})");
                 }
                 else if (message == L"guide") ReturnToGuide();
                 else if (message == L"login") LoginToBilibili();
+                else if (message.starts_with(L"select:"))
+                {
+                    PlaybackLink selected;
+                    if (ParsePlaybackLink(L"https://www.bilibili.com/video/" + message.substr(7) + L"/", selected)) session->watch = WatchUrl(selected);
+                }
+                else if (message.starts_with(L"open-original:"))
+                {
+                    const auto uri = L"https://www.bilibili.com/video/" + message.substr(14) + L"/";
+                    PlaybackLink original;
+                    if (ParsePlaybackLink(uri, original)) ShellExecuteW(nullptr, L"open", uri.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }
                 else if (message.starts_with(L"play:")) OpenPlaybackLink(L"https://www.bilibili.com/video/" + message.substr(5) + L"/?p=1");
             }
             return S_OK;
@@ -877,6 +1023,16 @@ void ClosePlayback()
     auto session = std::exchange(state, {});
     if (!session) return;
     KillTimer(g_browserWindow.load(), kPlaybackTimer);
+    session->catalogTransport.Cancel();
+    session->transport.Cancel();
+    // Release WebView deferrals before closing controllers or joining HTTP
+    // workers. No COM response remains blocked on a cancelled network read.
+    for (auto& request : session->requests)
+    {
+        Respond(*session, request.args.Get(), 410, nullptr, 0, L"Cache-Control: no-store\r\n");
+        request.deferral->Complete();
+    }
+    session->requests.clear();
     ++session->accountEpoch;
     if (session->accountView)
     {
@@ -910,11 +1066,5 @@ void ClosePlayback()
     session->sourceView.Reset(); session->sourceView2.Reset(); session->sourceController.Reset();
     session->catalogTransport.Stop();
     session->transport.Stop();
-    for (auto& request : session->requests)
-    {
-        Respond(*session, request.args.Get(), 410, nullptr, 0, L"Cache-Control: no-store\r\n");
-        request.deferral->Complete();
-    }
-    session->requests.clear();
 }
 }

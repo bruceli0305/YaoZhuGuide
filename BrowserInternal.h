@@ -20,8 +20,12 @@ extern std::atomic_bool g_shutdownRequested;
 extern std::atomic_bool g_initializationComplete;
 extern std::atomic<HWND> g_browserWindow;
 extern HWND g_accountLabel;
+extern std::atomic_int g_opacityPercent;
+void ApplyWindowOpacity(HWND window, int opacityPercent);
+void PersistConfiguredOpacity();
 extern ComPtr<ICoreWebView2> g_webView;
 void LayoutWindow(HWND window);
 void SetBrowserStatus(HWND window, const wchar_t* status);
+void LogPlaybackDiagnostic(const wchar_t* message);
 void FinishInitialization();
 }

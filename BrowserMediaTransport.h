@@ -14,6 +14,10 @@ namespace atlas_browser
 struct MediaBytes
 {
     unsigned status = 502;
+    // Private-origin diagnostics only. Never include URLs, headers or cookies.
+    const char* failure = "none";
+    unsigned nativeError = 0, upstreamStatus = 0;
+    uint64_t elapsedMs = 0, transferred = 0;
     std::wstring contentRange;
     std::vector<unsigned char> bytes;
 };

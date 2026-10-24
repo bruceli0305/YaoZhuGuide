@@ -15,6 +15,8 @@ bool OpenPlaybackLink(const std::wstring& uri);
 void ReturnToGuide();
 void LoginToBilibili();
 void RetryPlayback();
+bool IsBilibiliLoginUrl(const std::wstring& uri);
+bool HandleBilibiliLoginPopup(const std::wstring& uri);
 const std::wstring& BilibiliNickname();
 std::wstring ParseBilibiliNickname(const std::wstring& response);
 

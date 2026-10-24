@@ -112,6 +112,8 @@
     <None Include="playback-prototype\player.html" />
     <None Include="playback-prototype\player.js" />
     <None Include="playback-prototype\library.js" />
+    <None Include="playback-prototype\login.js" />
+    <None Include="playback-prototype\window.js" />
     <ClInclude Include="resource.h" />
     <ResourceCompile Include="YaoZhuGuide.rc" />
     <None Include="YaoZhuGuide.ini" />

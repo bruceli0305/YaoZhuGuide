@@ -699,6 +699,7 @@ void UpdateOpacityValueLabel(int opacityPercent)
  */
 void PaintTitleBar(HWND window, HDC deviceContext)
 {
+    if (g_webView && !g_runtimeErrorVisible) return;
     RECT clientBounds{};
     if (!GetClientRect(window, &clientBounds))
     {
@@ -931,6 +932,16 @@ void LayoutWindow(HWND window)
     RECT clientBounds{};
     if (!GetClientRect(window, &clientBounds))
     {
+        return;
+    }
+
+    // The owned page and login adapter provide one unified window header.
+    // Keep the native controls only as recovery UI when WebView2 is unavailable.
+    if (g_webView && !g_runtimeErrorVisible)
+    {
+        for (const HWND control : {g_opacityLabel, g_opacitySlider, g_opacityValueLabel, g_minimizeButton, g_maximizeButton, g_closeButton, g_accountLabel, g_guideButton, g_loginButton, g_playButton})
+            if (control) ShowWindow(control, SW_HIDE);
+        if (g_controller) g_controller->put_Bounds(clientBounds);
         return;
     }
 
@@ -1416,6 +1427,11 @@ std::wstring ReadConfiguredUrl()
     return IsHttpUrl(configuredUrl) ? configuredUrl : kDefaultUrl;
 }
 
+void LogPlaybackDiagnostic(const wchar_t* message)
+{
+    LogMessage(L"WARN", message);
+}
+
 void SetBrowserStatus(HWND window, const wchar_t* status)
 {
     if (window)
@@ -1669,7 +1685,7 @@ HRESULT HandleNewWindowRequested(
         return S_OK;
     }
 
-    if (OpenPlaybackLink(uri))
+    if (HandleBilibiliLoginPopup(uri) || OpenPlaybackLink(uri))
     {
         CoTaskMemFree(uri);
         return S_OK;
@@ -1741,7 +1757,7 @@ LRESULT CALLBACK BrowserWindowProc(HWND window, UINT message, WPARAM wParam, LPA
             };
             ScreenToClient(window, &point);
             // Empty space in the custom title bar behaves like a native caption.
-            if (point.y >= 0 && point.y < kTitleBarHeight)
+            if (!g_webView && point.y >= 0 && point.y < kTitleBarHeight)
             {
                 return HTCAPTION;
             }
@@ -1858,6 +1874,9 @@ LRESULT CALLBACK BrowserWindowProc(HWND window, UINT message, WPARAM wParam, LPA
         return DefWindowProcW(window, message, wParam, lParam);
 
     case WM_CLOSE:
+        // A visible close must not wait for synchronous WinHTTP workers to
+        // drain. The session still joins them safely before DLL unload.
+        ShowWindow(window, SW_HIDE);
         PersistConfiguredOpacity();
         // Manual close and addon unload both end this WebView session. That
         // releases the media surface so video cannot keep playing while the
@@ -2301,7 +2320,7 @@ extern "C" __declspec(dllexport) AddonDefinition_t* GetAddonDef()
         0xEA4022D7u,
         kNexusApiVersion,
         "小夭竺宝典",
-        {1, 1, 1, 0},
+        {1, 1, 7, 0},
         "协同学院",
         "【激战2的小夭竺】视频攻略大全",
         AddonLoad,

@@ -119,7 +119,7 @@ void MediaTransport::Run()
             m_queue.pop_front();
         }
         try { read->result = Fetch(*read); }
-        catch (...) { read->result = {}; }
+        catch (...) { read->result = {}; read->result.failure = "exception"; }
         read->complete = true;
     }
 }
@@ -127,57 +127,69 @@ void MediaTransport::Run()
 MediaBytes MediaTransport::Fetch(const MediaRead& read)
 {
     MediaBytes result;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    const auto started = std::chrono::steady_clock::now();
+    const auto deadline = started + std::chrono::seconds(15);
+    const auto failure = [&](const char* stage, unsigned error = 0) {
+        result.failure = stage;
+        result.nativeError = error;
+        result.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+        result.bytes.clear();
+        return result;
+    };
     const auto cancelled = [&] { return read.generation != Generation() || std::chrono::steady_clock::now() > deadline; };
     const auto catalogPath = read.url.starts_with(L"https://v2.gw2.org.cn/api/internal/content/guides")
         ? read.url.substr(std::wstring(L"https://v2.gw2.org.cn/api/internal/content/guides").size()) : L"invalid";
     const bool allowedCatalog = read.url == CatalogApiUrl(L"/catalog")
         || (catalogPath.starts_with(L"?category=") && read.url == CatalogApiUrl(L"/catalog/" + catalogPath.substr(10)))
         || (catalogPath.starts_with(L"/") && read.url == CatalogApiUrl(L"/catalog" + catalogPath));
-    if (cancelled() || (read.catalog ? !allowedCatalog : !IsPlaybackMediaUrl(read.url))) return result;
+    if (cancelled()) return failure("cancelled");
+    if (read.catalog ? !allowedCatalog : !IsPlaybackMediaUrl(read.url)) return failure("url-policy");
     URL_COMPONENTS parts{sizeof(parts)};
     parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength = static_cast<DWORD>(-1);
-    if (!WinHttpCrackUrl(read.url.c_str(), 0, 0, &parts)) return result;
+    if (!WinHttpCrackUrl(read.url.c_str(), 0, 0, &parts)) return failure("parse-url", GetLastError());
     const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
     std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
     if (parts.dwExtraInfoLength) path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
     HttpHandle session{WinHttpOpen(L"YaoZhuGuide/1.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0)};
-    if (!session.value) return result;
-    WinHttpSetTimeouts(session.value, 3000, 3000, 5000, 5000);
+    if (!session.value) return failure("open-session", GetLastError());
+    if (!WinHttpSetTimeouts(session.value, 3000, 3000, 5000, 5000)) return failure("set-timeouts", GetLastError());
     HttpHandle connection{WinHttpConnect(session.value, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0)};
-    if (!connection.value) return result;
+    if (!connection.value) return failure("connect", GetLastError());
     HttpHandle request{WinHttpOpenRequest(connection.value, L"GET", path.c_str(), nullptr, read.referer.c_str(), WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)};
-    if (!request.value) return result;
+    if (!request.value) return failure("open-request", GetLastError());
     DWORD disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS;
-    if (!WinHttpSetOption(request.value, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled))) return result;
+    if (!WinHttpSetOption(request.value, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled))) return failure("set-options", GetLastError());
     const std::wstring headers = read.catalog ? L"Accept: application/json\r\nCache-Control: no-cache\r\n"
         : L"Range: bytes=" + std::to_wstring(read.start) + L"-" + std::to_wstring(read.end) + L"\r\n";
-    if (cancelled() || !WinHttpSendRequest(request.value, headers.c_str(), static_cast<DWORD>(headers.size()), nullptr, 0, 0, 0)
-        || cancelled() || !WinHttpReceiveResponse(request.value, nullptr)) return result;
+    if (cancelled()) return failure(read.generation != Generation() ? "cancelled" : "deadline");
+    if (!WinHttpSendRequest(request.value, headers.c_str(), static_cast<DWORD>(headers.size()), nullptr, 0, 0, 0)) return failure("send", GetLastError());
+    if (cancelled()) return failure(read.generation != Generation() ? "cancelled" : "deadline");
+    if (!WinHttpReceiveResponse(request.value, nullptr)) return failure("receive-headers", GetLastError());
     DWORD status = 0, size = sizeof(status);
-    if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &size, nullptr)) return result;
+    if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &size, nullptr)) return failure("status-header", GetLastError());
+    result.upstreamStatus = status;
     if (read.catalog)
     {
-        if (status != 200) { result.status = status == 404 ? 404 : 502; return result; }
+        if (status != 200) { result.status = status == 404 ? 404 : 502; return failure("http-status"); }
         wchar_t contentType[128]{};
         size = sizeof(contentType);
         if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_CONTENT_TYPE, nullptr, contentType, &size, nullptr)
-            || !std::wstring(contentType).starts_with(L"application/json")) return result;
+            || !std::wstring(contentType).starts_with(L"application/json")) return failure("content-type");
         char buffer[8192];
         DWORD received = 0;
         while (!cancelled())
         {
-            if (!WinHttpReadData(request.value, buffer, sizeof(buffer), &received)) return {};
+            if (!WinHttpReadData(request.value, buffer, sizeof(buffer), &received)) return failure("read-body", GetLastError());
             if (!received) { result.status = 200; return result; }
-            if (result.bytes.size() + received > 2 * 1024 * 1024) return {};
+            if (result.bytes.size() + received > 2 * 1024 * 1024) return failure("body-limit");
             result.bytes.insert(result.bytes.end(), buffer, buffer + received);
         }
-        return {};
+        return failure(read.generation != Generation() ? "cancelled" : "deadline");
     }
-    if (status != 206) { result.status = status == 403 || status == 401 ? 403 : 502; return result; }
+    if (status != 206) { result.status = status == 403 || status == 401 ? 403 : 502; return failure("http-status"); }
     wchar_t contentRange[128]{};
     size = sizeof(contentRange);
-    if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_CONTENT_RANGE, nullptr, contentRange, &size, nullptr)) return result;
+    if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_CONTENT_RANGE, nullptr, contentRange, &size, nullptr)) return failure("range-header", GetLastError());
     result.contentRange = contentRange;
     const auto dash = result.contentRange.find(L'-'), slash = result.contentRange.find(L'/');
     uint64_t actualStart = 0, actualEnd = 0, total = 0;
@@ -185,18 +197,21 @@ MediaBytes MediaTransport::Fetch(const MediaRead& read)
         || !Number(result.contentRange.substr(6, dash - 6), actualStart)
         || !Number(result.contentRange.substr(dash + 1, slash - dash - 1), actualEnd)
         || !Number(result.contentRange.substr(slash + 1), total)
-        || actualStart != read.start || actualEnd < actualStart || actualEnd > read.end || actualEnd >= total) return {};
+        || actualStart != read.start || actualEnd < actualStart || actualEnd > read.end || actualEnd >= total) return failure("range-validation");
     const size_t expected = static_cast<size_t>(actualEnd - actualStart + 1);
-    if (expected > 1024 * 1024) return {};
+    if (expected > 1024 * 1024) return failure("body-limit");
     result.bytes.resize(expected);
     size_t offset = 0;
     while (offset < expected && !cancelled())
     {
         DWORD received = 0;
-        if (!WinHttpReadData(request.value, result.bytes.data() + offset, static_cast<DWORD>(expected - offset), &received) || !received) return {};
+        if (!WinHttpReadData(request.value, result.bytes.data() + offset, static_cast<DWORD>(expected - offset), &received)) return failure("read-body", GetLastError());
+        if (!received) return failure("truncated-body");
         offset += received;
+        result.transferred = offset;
     }
-    if (cancelled() || offset != expected) return {};
+    if (cancelled()) return failure(read.generation != Generation() ? "cancelled" : "deadline");
+    if (offset != expected) return failure("truncated-body");
     result.status = 206;
     return result;
 }
