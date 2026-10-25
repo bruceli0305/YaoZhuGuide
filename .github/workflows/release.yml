@@ -1,4 +1,4 @@
-name: Create GitHub Release
+name: Build and publish release
 
 on:
   push:
@@ -8,19 +8,59 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: yaozhu-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - name: Check out tagged source
         uses: actions/checkout@v4
-
-      - name: Create release
+      - name: Validate stable version tag
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw 'Expected vMAJOR.MINOR.PATCH' }
+          "RELEASE_VERSION=$($env:RELEASE_TAG.Substring(1))" >> $env:GITHUB_ENV
+      - name: Restore pinned WebView2 SDK
+        run: ./fetch-webview2.ps1
+      - name: Build x64 DLL, run native checks and package
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual Studio C++ toolchain is missing' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          & cmd.exe /d /c "`"$vcvars`" >nul && powershell.exe -NoProfile -ExecutionPolicy Bypass -File package-release.ps1 -Version $env:RELEASE_VERSION -PlatformToolset v143"
+          if ($LASTEXITCODE -ne 0) { throw 'Release build or native checks failed' }
+      - name: Check release contents
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          node tests/player-state.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Player state tests failed' }
+          python tests/test-release.py
+          if ($LASTEXITCODE -ne 0) { throw 'Release validation tests failed' }
+          python tests/verify-release.py --tag $env:RELEASE_TAG
+          if ($LASTEXITCODE -ne 0) { throw 'Release package validation failed' }
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "${{ github.ref_name }}" \
-            "release/YaoZhuGuide-${{ github.ref_name }}.zip" \
-            --repo "${{ github.repository }}" \
-            --title "小夭竺宝典 ${{ github.ref_name }}" \
-            --notes "内嵌 Quick Access 图标，默认打开 https://v2.gw2.org.cn/bilibili-topic。安装包只需解压 YaoZhuGuide.dll；已有同名 INI 配置仍可覆盖默认地址。"
+          $stage = "build/release/$env:RELEASE_TAG"
+          $notes = "docs/releases/$env:RELEASE_TAG.md"
+          $assets = @("$stage/YaoZhuGuide.dll", "$stage/YaoZhuGuide-$env:RELEASE_TAG.zip", "$stage/SHA256SUMS.txt")
+          $releaseArgs = @('release', 'create', $env:RELEASE_TAG) + $assets + @('--repo', $env:GH_REPO, '--verify-tag', '--draft', '--title', "小夭竺宝典 $env:RELEASE_TAG")
+          if (Test-Path -LiteralPath $notes) { $releaseArgs += @('--notes-file', $notes) }
+          else { $releaseArgs += '--generate-notes' }
+          & gh @releaseArgs
+          if ($LASTEXITCODE -ne 0) { throw 'Release draft or asset upload failed; nothing was published' }
+          & gh release edit $env:RELEASE_TAG --repo $env:GH_REPO --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub Release publication failed' }

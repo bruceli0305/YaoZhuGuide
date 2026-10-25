@@ -20,6 +20,15 @@ int main()
         assert(ParseBilibiliNickname(invalid).empty());
     assert(ParseBilibiliNickname(L"{\"code\":0,\"data\":{\"isLogin\":true,\"uname\":\"" + std::wstring(65, L'x') + L"\"}}").empty());
     assert(ParseBilibiliNickname(std::wstring(65537, L'x')).empty());
+    assert(!ParseBilibiliAccount(L"not JSON").has_value());
+    assert(!ParseBilibiliAccount(LR"({"code":-500,"message":"network error"})").has_value());
+    assert(!ParseBilibiliAccount(LR"({"code":0,"data":{"isLogin":true,"uname":""}})").has_value());
+    const auto signedOut = ParseBilibiliAccount(LR"({"code":-101})");
+    assert(signedOut.has_value() && signedOut->empty());
+    const auto anonymous = ParseBilibiliAccount(LR"({"code":0,"data":{"isLogin":false}})");
+    assert(anonymous.has_value() && anonymous->empty());
+    const auto knownAccount = ParseBilibiliAccount(LR"({"code":0,"data":{"isLogin":true,"uname":"verified"}})");
+    assert(knownAccount.has_value() && *knownAccount == L"verified");
     assert(IsBilibiliLoginUrl(L"https://passport.bilibili.com/login?gourl=https%3A%2F%2Fwww.bilibili.com"));
     assert(IsBilibiliLoginUrl(L"https://passport.bilibili.com/pc/passport/login/"));
     for (const auto* invalid : {L"https://passport.bilibili.com.evil/login", L"https://passport.bilibili.com@evil/login",
@@ -142,7 +151,10 @@ int main()
     const auto definition = liveDefinition();
     assert(definition->Signature == 0xEA4022D7u);
     assert(definition->Version.Major == 1 && definition->Version.Minor == 1
-        && definition->Version.Build == 7);
+        && definition->Version.Build == 8 && definition->Version.Revision == 0);
+    assert(static_cast<int>(definition->Provider) == 2);
+    assert(definition->UpdateLink && std::strcmp(definition->UpdateLink,
+        "https://github.com/bruceli0305/YaoZhuGuide") == 0);
     FreeLibrary(liveModule);
     CoUninitialize();
     std::puts("PASS: playback, account, embedded resources, config migration and production signature/version");

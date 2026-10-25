@@ -4,7 +4,7 @@ Guild Wars 2 Nexus 插件，作者：协同学院。
 
 【激战2的小夭竺】视频攻略大全。插件使用自有 Win32 窗口嵌入 WebView2，选集、列表、详情与播放器全部为 DLL 内嵌页面，通过协同学院现有接口读取数据，不再打开远程网站页面。
 
-## 内嵌宝典与高清播放（源码 1.1.7）
+## 内嵌宝典与高清播放（源码 1.1.8）
 
 默认使用浅色主题，右上角可切换浅色/深色，选择保存在本机，重新打开及登录返回后保留。切换主题不刷新页面或重新加载视频。
 
@@ -72,13 +72,13 @@ release/                 已验证的发布安装包
 - Windows
 - Visual Studio C++ x64 工具链
 - MSVC v145 与 Windows SDK 10.0.26100.0（包含 C++/WinRT、WinHTTP）
-- Nushell
+- PowerShell 和 Python 3（本地打包/校验使用；不随插件分发）
 - Microsoft Edge WebView2 Runtime（运行插件的机器需要）
 
 在仓库根目录执行：
 
 ```text
-nu fetch-webview2.nu
+powershell -NoProfile -File fetch-webview2.ps1
 msbuild YaoZhuGuide.sln /m /t:Rebuild /p:Configuration=Release /p:Platform=x64
 ```
 
@@ -118,14 +118,26 @@ Opacity=100
 
 诊断文件写入 `%LOCALAPPDATA%\YaoZhuGuide\YaoZhuGuide.log`，按 UTF-8 保存时间、进程/线程、状态和 HRESULT；日志超过 2 MiB 会自动截断。未处理异常会尽力生成 `%LOCALAPPDATA%\YaoZhuGuide\CrashDumps\*.dmp`，并继续交给 Nexus/游戏原有的崩溃处理流程。
 
-## 发布
+## 自动更新与发布
 
-正式发布前需要完成：
+从 1.1.8 起，DLL 使用 Nexus 的 GitHub 更新提供者（ABI 值 `2`），更新源为 `https://github.com/bruceli0305/YaoZhuGuide`。Nexus 按 Release 版本号检查更新并下载 `.dll` 附件；仅提交源码或上传 ZIP 不会形成可用更新。Nexus 自动更新开关、预发布偏好、GitHub 可达性和速率限制仍会影响检查结果，插件不自行启动下载线程或覆盖自身。
 
-1. 在 Raidcore Addon Library 确认插件项目和分配的签名 `0xEA4022D7`。
-2. 提升插件版本后创建对应的 Git tag 和 GitHub Release。
-3. 发布只包含 DLL 的安装包，并验证 Nexus 新安装和版本更新。
+1.1.7 及更早版本是 `UP_None`，需要退出游戏后手动替换一次 1.1.8 DLL，后续才能使用此更新源。升级继续保留 INI、账号 profile、主题与透明度设置；账号信息和缓存不会进入发布包。稳定版本默认用于更新，预发布需用户在 Nexus 中主动允许。
 
-当前源码使用分配的签名和 `UP_None`；仓库可以用于源码和手动安装，不依赖插件内自动更新。
+在 x64 Native Tools PowerShell 中准备本地包（只构建、检查和打包，不推送、不发版）：
+
+```powershell
+.\package-release.ps1 -Version 1.1.8
+```
+
+脚本执行 Release 重建和原生 DLL 检查，核验真实 `GetAddonDef` 的签名、版本、Provider 和仓库地址，再在被 Git 忽略的 `build/release/v1.1.8/` 生成 DLL、ZIP、JSON 校验清单和 `SHA256SUMS.txt`。ZIP 只有根目录的 `YaoZhuGuide.dll`；`tests/verify-release.py` 校验版本、SHA-256、PE x64 DLL 和归档内容。无需将任何新二进制文件加入 Git。
+
+正式发版还需要：
+
+1. 提升源码与原生断言中的版本，本地构建和检查通过；可选准备 `docs/releases/vX.Y.Z.md`，否则 GitHub 自动生成发布说明。
+2. 审核并提交源码；按仓库规则取得该次 Release 工作流的明确批准后，再推送对应的 `vX.Y.Z` 标签。
+3. GitHub Actions 在干净的 Windows 2022 runner 恢复固定 WebView2 SDK，使用 MSVC v143 从标签源码重建 x64 DLL、运行原生和打包检查，全部通过后自动创建 Release，上传 `YaoZhuGuide.dll`、手动安装 ZIP 和 `SHA256SUMS.txt`。无需手动编译或上传附件；任一步失败都不发布。单个 Release 仅提供一个 `.dll` 资产，避免 Nexus 选错文件；实际发布后还需验证公开下载与游戏内更新。
+
+协议依据：[Nexus Provider 定义](https://github.com/RaidcoreGG/Nexus/blob/main/Nexus/Host/Addons/AddEnum.h)、[GitHub 更新器](https://github.com/RaidcoreGG/Nexus/blob/main/Nexus/Host/Addons/Addon.cpp)。源码接入与本地打包通过不代表 Release 已发布或游戏内更新已验收。
 
 发布包只包含 `YaoZhuGuide.dll`，不得包含 `vendor/`、`build/`、WebView2 用户数据目录或本地缓存。

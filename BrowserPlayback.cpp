@@ -66,13 +66,14 @@ void PostAccountState(const PlaybackState& session)
     g_webView->PostWebMessageAsJson(data.Stringify().c_str());
 }
 
-void FinishAccountCheck(PlaybackState& session, std::wstring nickname)
+void FinishAccountCheck(PlaybackState& session, std::optional<std::wstring> nickname)
 {
     session.accountBusy = false;
     session.accountDeadline = 0;
     session.accountNextCheck = GetTickCount64() + (session.surface == Surface::Login ? 5000 : 60000);
-    const bool returnFromLogin = !nickname.empty() && session.surface == Surface::Login;
-    session.nickname = std::move(nickname);
+    const bool returnFromLogin = nickname && !nickname->empty() && session.surface == Surface::Login;
+    // A timeout or malformed response cannot prove that the cookie expired.
+    if (nickname) session.nickname = std::move(*nickname);
     if (g_accountLabel) SetWindowTextW(g_accountLabel, session.nickname.c_str());
     if (session.playerReady) PostAccountState(session);
     LayoutWindow(g_browserWindow.load());
@@ -146,10 +147,10 @@ void CheckAccount(const std::shared_ptr<PlaybackState>& session)
                                 [weak, epoch](HRESULT result, LPCWSTR json) -> HRESULT {
                                     const auto session = weak.lock();
                                     if (!session || state != session || epoch != session->accountEpoch || !session->accountBusy) return S_OK;
-                                    std::wstring name;
+                                    std::optional<std::wstring> name;
                                     if (SUCCEEDED(result) && json)
                                     {
-                                        try { name = ParseBilibiliNickname(std::wstring(JsonValue::Parse(json).GetString())); }
+                                        try { name = ParseBilibiliAccount(std::wstring(JsonValue::Parse(json).GetString())); }
                                         catch (...) {}
                                     }
                                     FinishAccountCheck(*session, std::move(name));
@@ -681,21 +682,28 @@ void PrepareSource(const std::shared_ptr<PlaybackState>& session)
 
 }
 
-std::wstring ParseBilibiliNickname(const std::wstring& response)
+std::optional<std::wstring> ParseBilibiliAccount(const std::wstring& response)
 {
-    if (response.size() > 65536) return {};
+    if (response.size() > 65536) return std::nullopt;
     try
     {
         const auto json = JsonObject::Parse(response);
-        if (json.GetNamedNumber(L"code") != 0) return {};
+        const auto code = json.GetNamedNumber(L"code");
+        if (code == -101) return std::wstring{}; // Official confirmed signed-out status.
+        if (code != 0) return std::nullopt;
         const auto data = json.GetNamedObject(L"data");
-        if (!data.GetNamedBoolean(L"isLogin")) return {};
+        if (!data.GetNamedBoolean(L"isLogin")) return std::wstring{};
         const std::wstring name(data.GetNamedString(L"uname"));
-        if (name.empty() || name.size() > 64) return {};
-        for (const auto ch : name) if (ch < 0x20 || ch == 0x7f) return {};
+        if (name.empty() || name.size() > 64) return std::nullopt;
+        for (const auto ch : name) if (ch < 0x20 || ch == 0x7f) return std::nullopt;
         return name;
     }
-    catch (...) { return {}; }
+    catch (...) { return std::nullopt; }
+}
+
+std::wstring ParseBilibiliNickname(const std::wstring& response)
+{
+    return ParseBilibiliAccount(response).value_or(std::wstring{});
 }
 
 const std::wstring& BilibiliNickname()

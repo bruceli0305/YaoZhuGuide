@@ -2,6 +2,7 @@
 #include <WebView2.h>
 #include <string>
 #include <cstdint>
+#include <optional>
 
 namespace atlas_browser
 {
@@ -19,6 +20,8 @@ bool IsBilibiliLoginUrl(const std::wstring& uri);
 bool HandleBilibiliLoginPopup(const std::wstring& uri);
 const std::wstring& BilibiliNickname();
 std::wstring ParseBilibiliNickname(const std::wstring& response);
+// nullopt means unverified/failed, empty means confirmed signed out.
+std::optional<std::wstring> ParseBilibiliAccount(const std::wstring& response);
 
 struct PlaybackLink { std::wstring bvid; unsigned part = 1; };
 bool ParsePlaybackLink(const std::wstring& uri, PlaybackLink& link);

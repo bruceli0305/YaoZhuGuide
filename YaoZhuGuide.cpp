@@ -116,6 +116,7 @@ enum EAddonFlags
 enum EUpdateProvider
 {
     UP_None = 0,
+    UP_GitHub = 2, // Nexus EUpdateProvider ABI: None=0, Raidcore=1, GitHub=2.
 };
 
 struct AddonVersion_t
@@ -2320,14 +2321,14 @@ extern "C" __declspec(dllexport) AddonDefinition_t* GetAddonDef()
         0xEA4022D7u,
         kNexusApiVersion,
         "小夭竺宝典",
-        {1, 1, 7, 0},
+        {1, 1, 8, 0},
         "协同学院",
         "【激战2的小夭竺】视频攻略大全",
         AddonLoad,
         AddonUnload,
         AF_None,
-        UP_None,
-        nullptr,
+        UP_GitHub,
+        "https://github.com/bruceli0305/YaoZhuGuide",
     };
 
     return &definition;

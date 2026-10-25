@@ -93,6 +93,8 @@ function show(message) {
 
 function pause() {
   wanted = false
+  buffering = false
+  if (!seeking) clearTimeout(seekDeadline)
   video.pause()
   audio.pause()
   if (phase === 'ready') show('已暂停')
@@ -310,8 +312,14 @@ for (const element of [video, audio]) {
     fail('播放中断，请重新加载视频。')
   })
 }
-video.addEventListener('ended', () => { pause(); show('播放结束') })
-audio.addEventListener('ended', () => { pause(); show('播放结束') })
+for (const element of [video, audio]) {
+  element.addEventListener('ended', () => {
+    // Like pause/error, ended can be queued by a source that was just replaced.
+    if (phase !== 'ready' || !element.ended) return
+    pause()
+    show('播放结束')
+  })
+}
 window.addEventListener('pagehide', () => {
   generation++
   phase = 'closed'
