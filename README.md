@@ -2,7 +2,7 @@
 
 Guild Wars 2 Nexus 插件，作者：协同学院。
 
-## 2.0.0 原生版
+## 2.0.1 原生版
 
 当前版本使用原生播放器。构建和安装说明见 [原生版文档](nexus-addon/TyriaAtlasBrowser/native/README.md)，发行包使用 `package-native-release.ps1` 生成。下方文档适用于 1.x 版本。
 

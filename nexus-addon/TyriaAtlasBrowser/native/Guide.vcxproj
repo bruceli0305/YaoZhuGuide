@@ -60,6 +60,7 @@
     <ClCompile Include="Catalog.cpp" />
     <ClCompile Include="OfflineCatalog.cpp" />
     <ClCompile Include="NetworkClient.cpp" Condition="'$(TestHost)'!='true'" />
+    <ClCompile Include="SearchInput.cpp" Condition="'$(TestHost)'!='true'" />
     <ClCompile Include="..\BrowserMediaTransport.cpp" />
     <ClCompile Include="..\..\ChatTranslator\PluginFonts.cpp" Condition="'$(TestHost)'!='true'" />
     <ClCompile Include="$(ImGuiDir)\imgui.cpp"><WarningLevel>TurnOffAllWarnings</WarningLevel></ClCompile>
@@ -74,7 +75,7 @@
   </ItemDefinitionGroup>
   <ItemDefinitionGroup>
     <Link>
-      <AdditionalDependencies>mf.lib;mfplat.lib;mfuuid.lib;ole32.lib;oleaut32.lib;windowscodecs.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>mf.lib;mfplat.lib;mfuuid.lib;ole32.lib;oleaut32.lib;windowscodecs.lib;bcrypt.lib;imm32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

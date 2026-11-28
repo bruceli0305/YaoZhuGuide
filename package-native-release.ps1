@@ -5,7 +5,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
-    $version = '2.0.0'
+    $version = '2.0.1'
     $project = 'nexus-addon/TyriaAtlasBrowser/native/Guide.vcxproj'
     $build = Join-Path $PSScriptRoot 'build/native'
     $download = Join-Path $build 'published/CoSNetwork.exe'

@@ -8,6 +8,8 @@
 #include "LoginQr.h"
 #include "NetworkClient.h"
 #include "Playback.h"
+#include "SearchInput.h"
+#include <imgui_internal.h>
 #ifdef YAOZHU_INTERACTIVE_PREVIEW
 #include "PreviewOptions.h"
 #endif
@@ -47,6 +49,7 @@ std::filesystem::path settingsFile;
 bool settingsWriteFailed;
 chat::PluginFonts fonts;
 std::unique_ptr<atlas_browser::MediaTransport> transport;
+SearchInput searchInput;
 
 const ImVec4 kBackground{0.048f, 0.073f, 0.103f, 1};
 const ImVec4 kPanel{0.072f, 0.109f, 0.145f, 1};
@@ -107,7 +110,7 @@ ImGuiWindowFlags MouseFlags()
 OfflineCatalog offlineCatalog;
 
 struct View {
-    std::array<char, 256> query{};
+    SearchInput::Query query{};
     std::string category, slug;
     std::optional<VideoDetail> detail;
     std::shared_ptr<CatalogRead> detailRequest;
@@ -452,7 +455,17 @@ void DrawTree(const ImVec2& size)
     }
     ImGui::SetNextItemWidth(-1);
     const char* hint = "搜索选集 / 视频";
-    const bool searchChanged = ImGui::InputTextWithHint("##search", hint, view.query.data(), view.query.size());
+    bool searchChanged = searchInput.Read(view.query);
+    const bool nativeInput = searchInput.Available();
+    searchChanged |= ImGui::InputTextWithHint("##search", hint, view.query.data(), view.query.size(),
+        nativeInput ? ImGuiInputTextFlags_ReadOnly : ImGuiInputTextFlags_None);
+    if (nativeInput && !mousePassthrough && ImGui::IsItemVisible()) {
+        const auto a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+        const bool focus = ImGui::IsItemClicked() || ImGui::IsItemActivated();
+        searchInput.Update(view.query, {static_cast<LONG>(a.x), static_cast<LONG>(a.y), static_cast<LONG>(b.x),
+            static_cast<LONG>(b.y)}, static_cast<int>(ImGui::GetFontSize()), focus);
+        if (focus) ImGui::ClearActiveID();
+    } else searchInput.Hide();
     DrawAccountShortcut();
     ImGui::Separator();
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {9, 3});
@@ -1258,7 +1271,7 @@ void DrawPage(ID3D11Device* device, bool freshlyVerified)
         const float sidebar = room.x >= 670 ? std::clamp(room.x * 0.30f, 222.0f, 292.0f) : room.x * 0.39f;
         DrawTree(stacked ? ImVec2{0, std::max(80.0f, room.y * 0.42f)} : ImVec2{sidebar, 0});
         if (!stacked) ImGui::SameLine();
-    }
+    } else searchInput.Hide();
     DrawPlayer(device, freshlyVerified);
 }
 
@@ -1296,6 +1309,9 @@ void Render()
         mouseToggleRequested.store(false);
     }
     if (!visible) {
+        searchInput.Hide();
+        SearchInput::Query discarded{};
+        searchInput.Read(discarded);
         if (wasVisible) {
             transport->Cancel();
             view = {};
@@ -1335,8 +1351,11 @@ void Render()
     const auto* window = font ? kWindow : "YaoZhu Guide###YaoZhuGuide";
     if (ImGui::Begin(window, &visible, flags)) {
         if (font) DrawPage(device.Get(), freshlyVerified);
-        else ImGui::TextWrapped("The YaoZhu Guide needs the Windows Microsoft YaHei font and a Direct3D 11 device.");
-    }
+        else {
+            searchInput.Hide();
+            ImGui::TextWrapped("The YaoZhu Guide needs the Windows Microsoft YaHei font and a Direct3D 11 device.");
+        }
+    } else searchInput.Hide();
     ImGui::End();
     if (font) ImGui::PopFont();
 }
@@ -1370,6 +1389,11 @@ void Load(AddonAPI_t* host)
         return;
     }
     api = host;
+    if (host->SwapChain) {
+        DXGI_SWAP_CHAIN_DESC swap{};
+        if (SUCCEEDED(static_cast<IDXGISwapChain*>(host->SwapChain)->GetDesc(&swap)))
+            searchInput.Attach(swap.OutputWindow, module);
+    }
     try { PrepareNetworkHost(settingsFile.parent_path(), module); }
     catch (...) { LogDiagnostic(NexusLogLevel::Warning, "network-helper stage=schedule-failed"); }
     LogDiagnostic(NexusLogLevel::Info, "native guide loaded (playback diagnostics enabled, anonymous max=480p)");
@@ -1407,6 +1431,7 @@ void Unload()
     if (closeRegistered) api->GUI_DeregisterCloseOnEscape(kWindow);
     api->GUI_Deregister(Render);
     api->GUI_Deregister(RenderOptions);
+    searchInput.Stop();
     StopPreview();
     if (previewOpening.valid()) {
         try { previewOpening.get(); } catch (...) {}
@@ -1483,7 +1508,7 @@ extern "C" __declspec(dllexport) AddonDefinition_t* GetAddonDef()
     constexpr auto updateLink = "https://github.com/bruceli0305/YaoZhuGuide";
 #endif
     static AddonDefinition_t definition{0xEA4022D7u, 6, name,
-        {2, 0, 0, 0}, "gw2.org.cn", "【激战2的小夭竺】视频攻略大全",
+        {2, 0, 1, 0}, "gw2.org.cn", "【激战2的小夭竺】视频攻略大全",
         Load, Unload, AF_None, provider, updateLink};
     return &definition;
 }
