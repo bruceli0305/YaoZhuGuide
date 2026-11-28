@@ -53,13 +53,13 @@ public:
     {
         return source_->EndGetEvent(result, event);
     }
-    STDMETHODIMP QueueEvent(MediaEventType type, REFGUID extendedType, HRESULT status, const PROPVARIANT* value) override
+    STDMETHODIMP QueueEvent(MediaEventType type, REFGUID extendedType, HRESULT status, const PROPVARIANT* eventData) override
     {
-        return source_->QueueEvent(type, extendedType, status, value);
+        return source_->QueueEvent(type, extendedType, status, eventData);
     }
-    STDMETHODIMP GetService(REFGUID service, REFIID type, void** value) override
+    STDMETHODIMP GetService(REFGUID service, REFIID type, void** serviceObject) override
     {
-        return MFGetService(source_.Get(), service, type, value);
+        return MFGetService(source_.Get(), service, type, serviceObject);
     }
 
 private:
