@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{B16F66D8-C83B-47E7-84BE-C740EEBA38AD}</ProjectGuid>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType Condition="'$(TestHost)'!='true'">DynamicLibrary</ConfigurationType>
+    <ConfigurationType Condition="'$(TestHost)'=='true'">Application</ConfigurationType>
+    <PlatformToolset>v145</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <OutDir>$(ProjectDir)..\build\native\</OutDir>
+    <IntDir>$(OutDir)obj\addon\</IntDir>
+    <IntDir Condition="'$(TestHost)'=='true'">$(OutDir)obj\host\</IntDir>
+    <IntDir Condition="'$(InteractivePreview)'=='true'">$(OutDir)obj\preview\</IntDir>
+    <TargetName>YaoZhuGuide</TargetName>
+    <TargetName Condition="'$(TestHost)'=='true'">GuideHost</TargetName>
+    <TargetName Condition="'$(InteractivePreview)'=='true'">YaoZhuGuidePreview</TargetName>
+    <ImGuiDir>$(ProjectDir)..\..\RotationAssistant\vendor\imgui</ImGuiDir>
+    <LinkIncremental>false</LinkIncremental>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <ConformanceMode>true</ConformanceMode>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+      <PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;NOMINMAX;UNICODE;_UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ImGuiDir);$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>windowsapp.lib;winhttp.lib;ws2_32.lib;d3d11.lib;shell32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ResourceCompile Include="Guide.rc" Condition="'$(TestHost)'!='true'" />
+    <ClCompile Include="Addon.cpp" Condition="'$(TestHost)'!='true'" />
+    <ClCompile Include="Host.cpp" Condition="'$(TestHost)'=='true'" />
+    <ClCompile Include="Playback.cpp" />
+    <ClCompile Include="RemotePlayback.cpp" />
+    <ClCompile Include="Bilibili.cpp" />
+    <ClCompile Include="Diagnostics.cpp" />
+    <ClCompile Include="LoginQr.cpp" />
+    <ClCompile Include="$(ImGuiDir)\backends\imgui_impl_dx11.cpp" Condition="'$(TestHost)'=='true'"><WarningLevel>TurnOffAllWarnings</WarningLevel></ClCompile>
+    <ClCompile Include="$(ImGuiDir)\backends\imgui_impl_win32.cpp" Condition="'$(TestHost)'=='true'"><WarningLevel>TurnOffAllWarnings</WarningLevel></ClCompile>
+    <ClCompile Include="Catalog.cpp" />
+    <ClCompile Include="OfflineCatalog.cpp" />
+    <ClCompile Include="NetworkClient.cpp" Condition="'$(TestHost)'!='true'" />
+    <ClCompile Include="..\BrowserMediaTransport.cpp" />
+    <ClCompile Include="..\..\ChatTranslator\PluginFonts.cpp" Condition="'$(TestHost)'!='true'" />
+    <ClCompile Include="$(ImGuiDir)\imgui.cpp"><WarningLevel>TurnOffAllWarnings</WarningLevel></ClCompile>
+    <ClCompile Include="$(ImGuiDir)\imgui_draw.cpp"><WarningLevel>TurnOffAllWarnings</WarningLevel></ClCompile>
+    <ClCompile Include="$(ImGuiDir)\imgui_tables.cpp"><WarningLevel>TurnOffAllWarnings</WarningLevel></ClCompile>
+    <ClCompile Include="$(ImGuiDir)\imgui_widgets.cpp"><WarningLevel>TurnOffAllWarnings</WarningLevel></ClCompile>
+  </ItemGroup>
+  <ItemDefinitionGroup Condition="'$(InteractivePreview)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>YAOZHU_INTERACTIVE_PREVIEW;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup>
+    <Link>
+      <AdditionalDependencies>mf.lib;mfplat.lib;mfuuid.lib;ole32.lib;oleaut32.lib;windowscodecs.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="PrepareNetworkHost" BeforeTargets="ClCompile" Condition="'$(TestHost)'!='true'">
+    <MSBuild Projects="NetworkHost.vcxproj" Properties="Configuration=$(Configuration);Platform=$(Platform);OutDir=$(OutDir)"
+      Condition="'$(PublishedNetworkHost)'==''" />
+    <Copy SourceFiles="$(PublishedNetworkHost)" DestinationFiles="$(OutDir)CoSNetwork.exe"
+      Condition="'$(PublishedNetworkHost)'!=''" SkipUnchangedFiles="true" />
+    <GetFileHash Files="$(OutDir)CoSNetwork.exe">
+      <Output TaskParameter="Hash" PropertyName="NetworkHostHash" />
+    </GetFileHash>
+    <WriteLinesToFile File="$(IntDir)NetworkHostHash.h" Lines="#define COS_NETWORK_SHA &quot;$(NetworkHostHash)&quot;"
+      Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <Copy SourceFiles="$(OutDir)CoSNetwork.exe"
+      DestinationFolder="$(OutDir)network-upload\downloads\plugins\cos-network\$(NetworkHostHash)" SkipUnchangedFiles="true" />
+    <WriteLinesToFile File="$(OutDir)network-upload\downloads\plugins\cos-network\.latest"
+      Lines="$(NetworkHostHash)/CoSNetwork.exe" Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
+</Project>

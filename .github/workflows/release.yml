@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   release:
-    runs-on: windows-2022
+    runs-on: windows-2025
     timeout-minutes: 20
     defaults:
       run:
@@ -28,22 +28,18 @@ jobs:
         run: |
           if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw 'Expected vMAJOR.MINOR.PATCH' }
           "RELEASE_VERSION=$($env:RELEASE_TAG.Substring(1))" >> $env:GITHUB_ENV
-      - name: Restore pinned WebView2 SDK
-        run: ./fetch-webview2.ps1
       - name: Build x64 DLL, run native checks and package
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vs) { throw 'Visual Studio C++ toolchain is missing' }
-          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
-          & cmd.exe /d /c "`"$vcvars`" >nul && powershell.exe -NoProfile -ExecutionPolicy Bypass -File package-release.ps1 -Version $env:RELEASE_VERSION -PlatformToolset v143"
-          if ($LASTEXITCODE -ne 0) { throw 'Release build or native checks failed' }
+          if ($env:RELEASE_VERSION -ne '2.0.0') { throw 'Release tag does not match the native source version' }
+          $msbuild = Join-Path $vs 'MSBuild\Current\Bin\amd64\MSBuild.exe'
+          ./package-native-release.ps1 -PlatformToolset v143 -MSBuildPath $msbuild
       - name: Check release contents
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          node tests/player-state.mjs
-          if ($LASTEXITCODE -ne 0) { throw 'Player state tests failed' }
           python tests/test-release.py
           if ($LASTEXITCODE -ne 0) { throw 'Release validation tests failed' }
           python tests/verify-release.py --tag $env:RELEASE_TAG
@@ -56,7 +52,7 @@ jobs:
         run: |
           $stage = "build/release/$env:RELEASE_TAG"
           $notes = "docs/releases/$env:RELEASE_TAG.md"
-          $assets = @("$stage/YaoZhuGuide.dll", "$stage/YaoZhuGuide-$env:RELEASE_TAG.zip", "$stage/SHA256SUMS.txt")
+          $assets = @("$stage/YaoZhuGuide.dll", "$stage/YaoZhuGuide-$env:RELEASE_TAG.zip", "$stage/SHA256SUMS.txt", "$stage/THIRD-PARTY-NOTICES.txt")
           $releaseArgs = @('release', 'create', $env:RELEASE_TAG) + $assets + @('--repo', $env:GH_REPO, '--verify-tag', '--draft', '--title', "小夭竺宝典 $env:RELEASE_TAG")
           if (Test-Path -LiteralPath $notes) { $releaseArgs += @('--notes-file', $notes) }
           else { $releaseArgs += '--generate-notes' }

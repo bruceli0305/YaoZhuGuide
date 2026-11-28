@@ -1,0 +1,4 @@
+#include "../resource.h"
+
+IDR_YAOZHU_ICON PNG "../assets/YaoZhuGuideIcon.png"
+IDR_YAOZHU_CATALOG RCDATA "catalog-seed.json"

@@ -2,6 +2,11 @@
 
 Guild Wars 2 Nexus 插件，作者：协同学院。
 
+## 2.0.0 原生版
+
+当前版本使用原生播放器。构建和安装说明见 [原生版文档](nexus-addon/TyriaAtlasBrowser/native/README.md)，发行包使用 `package-native-release.ps1` 生成。下方文档适用于 1.x 版本。
+
+
 【激战2的小夭竺】视频攻略大全。插件使用自有 Win32 窗口嵌入 WebView2，选集、列表、详情与播放器全部为 DLL 内嵌页面，通过协同学院现有接口读取数据，不再打开远程网站页面。
 
 ## 内嵌宝典与高清播放（源码 1.1.8）
