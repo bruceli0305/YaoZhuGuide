@@ -364,7 +364,6 @@ void RunPreview(const Graphics& graphics, ReadPreviewOptions readOptions)
         render();
         DrawOptionsWindow();
         ImGui::Render();
-        if (!*visibility) break;
         constexpr float background[]{0.075f, 0.085f, 0.11f, 1.0f};
         auto* view = target.Get();
         graphics.context->OMSetRenderTargets(1, &view, nullptr);
@@ -406,7 +405,7 @@ const AddonDefinition_t* CheckAddonDefinition(HMODULE library, bool interactive)
     const auto* definition = getDefinition();
     Check(definition->Signature == 0xEA4022D7u && definition->APIVersion == 6
         && definition->Version.Major == 2 && definition->Version.Minor == 0
-        && definition->Version.Build == 1 && definition->Version.Revision == 0, "Native addon identity and version");
+        && definition->Version.Build == 2 && definition->Version.Revision == 0, "Native addon identity and version");
     if (interactive) Check(definition->Provider == UP_None && !definition->UpdateLink, "Preview update settings");
     else Check(std::string_view(definition->Name) == "小夭竺宝典" && definition->Provider == UP_GitHub
         && definition->UpdateLink && std::string_view(definition->UpdateLink) == "https://github.com/bruceli0305/YaoZhuGuide",
@@ -503,7 +502,7 @@ void RunAddon(const std::wstring& path, const Graphics& graphics, bool interacti
         AddonUnloadFn unload;
         ~Addon() { if (unload) unload(); }
     } addon{definition->Unload};
-    Check(render && renderOptions && keybind && mouseBind && visibility, "Nexus registrations");
+    Check(render && renderOptions && keybind && mouseBind && !visibility, "Nexus registrations without global Escape close");
     keybind("KB_YAOZHUGUIDE_TOGGLE", false);
     if (interactive) {
         const auto options = reinterpret_cast<ReadPreviewOptions>(
@@ -526,6 +525,9 @@ void RunAddon(const std::wstring& path, const Graphics& graphics, bool interacti
     Check(ActiveChild("/tree-results_") && ActiveChild("/player_"), "Catalog and player stay visible together");
     const auto* guide = ImGui::FindWindowByName("###YaoZhuGuide");
     Check(guide, "Guide window missing");
+    if (visibility) *visibility = false; // Simulate Nexus closing registered windows on game Escape.
+    Frame();
+    Check(ActiveChild("/tree-results_") && ActiveChild("/video-info_"), "Escape closed the guide or lost the selected video");
     const auto regular = guide->Size;
     const auto regularPos = guide->Pos;
     const float playerWidth = ActiveChild("/player_")->Size.x;
@@ -579,9 +581,13 @@ void RunAddon(const std::wstring& path, const Graphics& graphics, bool interacti
     optionsVisible = false;
     Frame();
     Check(ActiveChild("/tree-results_") && ActiveChild("/video-info_"), "Leaving settings lost the selected video");
-    *visibility = false;
+    const auto title = guide->TitleBarRect();
+    ClickAt({title.Max.x - 15, (title.Min.y + title.Max.y) * 0.5f});
     Frame();
+    Check(!ActiveChild("/tree-results_"), "Title bar close did not hide the guide");
     keybind("KB_YAOZHUGUIDE_TOGGLE", false);
+    Frame();
+    Check(ActiveChild("/tree-results_") && ActiveChild("/video-info_"), "Reopening did not retain the selected video");
     io.DisplaySize = {500, 390};
     WaitFor([] { Frame(); return ActiveChild("/tree-results_") && ActiveChild("/player_"); }, "Narrow layout unavailable");
     io.DisplaySize = {340, 360};
@@ -599,7 +605,7 @@ void RunAddon(const std::wstring& path, const Graphics& graphics, bool interacti
     unsigned restoredAlpha = 0;
     for (const auto& vertex : guide->DrawList->VtxBuffer) restoredAlpha = std::max(restoredAlpha, vertex.col >> IM_COL32_A_SHIFT);
     Check(std::abs(static_cast<int>(restoredAlpha) - static_cast<int>(255 * saved / 100)) <= 2, "Opacity was not restored after reload");
-    std::puts("addon: catalog/details; plugin fullscreen; keyboard and Quick Access recovery; opacity persisted after reload; compact layouts");
+    std::puts("addon: catalog/details; Escape keeps guide open; manual close restores selection; fullscreen; Quick Access; opacity; compact layouts");
 }
 
 ComPtr<IAudioMeterInformation> ProcessAudioMeter()
@@ -797,7 +803,7 @@ int wmain(int argc, wchar_t** argv)
             Check(library.value, "Load release DLL");
             CheckAddonDefinition(library.value, false);
             CheckQr();
-            std::puts("PASS: native x64 release 2.0.1, Nexus API 6 and update metadata");
+            std::puts("PASS: native x64 release 2.0.2, Nexus API 6 and update metadata");
             return 0;
         } catch (const std::exception& error) {
             std::fprintf(stderr, "FAIL: %s\n", error.what());

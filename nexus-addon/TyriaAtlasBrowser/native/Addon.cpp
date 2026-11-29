@@ -40,7 +40,7 @@ static_assert(IMGUI_VERSION_NUM == 18000);
 
 HMODULE module;
 AddonAPI_t* api;
-bool visible, wasVisible, shortcutRegistered, bindsRegistered, closeRegistered, focusRequested;
+bool visible, wasVisible, shortcutRegistered, bindsRegistered, focusRequested;
 std::atomic_bool openRequested, mouseToggleRequested;
 bool fullscreen, mousePassthrough;
 int opacity = 100;
@@ -210,15 +210,20 @@ void StopPreview()
     previewResume.reset();
 }
 
+std::optional<PlaybackResume> CurrentPlaybackResume()
+{
+    if (previewResume) return previewResume;
+    auto* engine = previewPlayback ? previewPlayback->Engine() : nullptr;
+    if (!engine) return {};
+    const auto position = engine->GetCurrentTime();
+    return PlaybackResume{std::isfinite(position) && !engine->IsEnded() ? position : 0, engine->GetPlaybackRate()};
+}
+
 void ReloadRemoteQuality(unsigned height)
 {
     auto* engine = previewPlayback ? previewPlayback->Engine() : nullptr;
-    auto resume = previewResume;
+    const auto resume = CurrentPlaybackResume();
     const bool wasPlaying = playWhenReady || (engine && !engine->IsPaused() && !engine->IsEnded());
-    if (engine && !resume) {
-        const auto position = engine->GetCurrentTime();
-        resume = PlaybackResume{std::isfinite(position) && !engine->IsEnded() ? position : 0, engine->GetPlaybackRate()};
-    }
     if (engine && !engine->IsPaused()) engine->Pause();
     StopPreview();
     preferredHeight = height;
@@ -1310,15 +1315,16 @@ void Render()
     }
     if (!visible) {
         searchInput.Hide();
-        SearchInput::Query discarded{};
-        searchInput.Read(discarded);
+        searchInput.Read(view.query);
         if (wasVisible) {
             transport->Cancel();
-            view = {};
+            view.detailRequest.reset();
             wasVisible = false;
             fullscreen = mousePassthrough = false;
             previewLoadPending = false;
+            const auto resume = view.detail ? CurrentPlaybackResume() : std::nullopt;
             StopPreview();
+            previewResume = resume;
         }
         mouseToggleRequested.store(false);
         return;
@@ -1326,6 +1332,9 @@ void Render()
     if (mouseToggleRequested.exchange(false)) mousePassthrough = !mousePassthrough;
     if (!wasVisible) {
         wasVisible = true;
+        if (view.detail) previewLoadPending = !view.detail->parts.empty();
+        else if (!view.slug.empty() && view.detailStatus == 0)
+            view.detailRequest = Request(*transport, Page::Detail, view.category, view.slug, false);
 #ifdef YAOZHU_INTERACTIVE_PREVIEW
         if (remoteSample) {
             SelectVideo(kSampleCategory, kSampleSlug);
@@ -1400,10 +1409,6 @@ void Load(AddonAPI_t* host)
     DrainDiagnostics(api->Log);
     api->GUI_Register(NexusRenderType::Render, Render);
     api->GUI_Register(NexusRenderType::OptionsRender, RenderOptions);
-    if (api->GUI_RegisterCloseOnEscape && api->GUI_DeregisterCloseOnEscape) {
-        api->GUI_RegisterCloseOnEscape(kWindow, &visible);
-        closeRegistered = true;
-    }
     if (api->InputBinds_RegisterWithString && api->InputBinds_Deregister) {
         api->InputBinds_RegisterWithString(kKeybind, HandleShortcut, "(null)");
         api->InputBinds_RegisterWithString(kMouseBind, HandleShortcut, kMouseChord);
@@ -1428,7 +1433,6 @@ void Unload()
         api->InputBinds_Deregister(kKeybind);
         api->InputBinds_Deregister(kMouseBind);
     }
-    if (closeRegistered) api->GUI_DeregisterCloseOnEscape(kWindow);
     api->GUI_Deregister(Render);
     api->GUI_Deregister(RenderOptions);
     searchInput.Stop();
@@ -1460,7 +1464,7 @@ void Unload()
     DrainDiagnostics(api->Log);
     fonts.Reset();
     view = {};
-    visible = wasVisible = closeRegistered = focusRequested = shortcutRegistered = bindsRegistered = false;
+    visible = wasVisible = focusRequested = shortcutRegistered = bindsRegistered = false;
     fullscreen = mousePassthrough = false;
     opacity = savedOpacity = 100;
     settingsFile.clear();
@@ -1508,7 +1512,7 @@ extern "C" __declspec(dllexport) AddonDefinition_t* GetAddonDef()
     constexpr auto updateLink = "https://github.com/bruceli0305/YaoZhuGuide";
 #endif
     static AddonDefinition_t definition{0xEA4022D7u, 6, name,
-        {2, 0, 1, 0}, "gw2.org.cn", "【激战2的小夭竺】视频攻略大全",
+        {2, 0, 2, 0}, "gw2.org.cn", "【激战2的小夭竺】视频攻略大全",
         Load, Unload, AF_None, provider, updateLink};
     return &definition;
 }
