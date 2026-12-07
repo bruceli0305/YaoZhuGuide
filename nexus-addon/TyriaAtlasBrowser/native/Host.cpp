@@ -405,7 +405,7 @@ const AddonDefinition_t* CheckAddonDefinition(HMODULE library, bool interactive)
     const auto* definition = getDefinition();
     Check(definition->Signature == 0xEA4022D7u && definition->APIVersion == 6
         && definition->Version.Major == 2 && definition->Version.Minor == 0
-        && definition->Version.Build == 2 && definition->Version.Revision == 0, "Native addon identity and version");
+        && definition->Version.Build == 3 && definition->Version.Revision == 0, "Native addon identity and version");
     if (interactive) Check(definition->Provider == UP_None && !definition->UpdateLink, "Preview update settings");
     else Check(std::string_view(definition->Name) == "小夭竺宝典" && definition->Provider == UP_GitHub
         && definition->UpdateLink && std::string_view(definition->UpdateLink) == "https://github.com/bruceli0305/YaoZhuGuide",
@@ -803,7 +803,7 @@ int wmain(int argc, wchar_t** argv)
             Check(library.value, "Load release DLL");
             CheckAddonDefinition(library.value, false);
             CheckQr();
-            std::puts("PASS: native x64 release 2.0.2, Nexus API 6 and update metadata");
+            std::puts("PASS: native x64 release 2.0.3, Nexus API 6 and update metadata");
             return 0;
         } catch (const std::exception& error) {
             std::fprintf(stderr, "FAIL: %s\n", error.what());

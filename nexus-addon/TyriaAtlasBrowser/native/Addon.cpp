@@ -131,12 +131,61 @@ unsigned hotkeyRevision = 0;
 #endif
 
 std::unique_ptr<Playback> previewPlayback;
-std::shared_ptr<atlas_browser::MediaTransport> previewTransport;
+using atlas_browser::MediaTransport;
+enum class PlaybackPath { Direct, Helper };
+
+PlaybackPath Alternate(PlaybackPath path)
+{
+    return path == PlaybackPath::Direct ? PlaybackPath::Helper : PlaybackPath::Direct;
+}
+
+const char* PlaybackPathName(PlaybackPath path)
+{
+    return path == PlaybackPath::Direct ? "dll-direct" : "network-helper";
+}
+
+struct PreviewRequest {
+    std::atomic_bool cancelled = false;
+    std::atomic<PlaybackPath> path = PlaybackPath::Direct;
+
+    bool UseTransport(const std::shared_ptr<MediaTransport>& next)
+    {
+        std::lock_guard lock(mutex);
+        if (cancelled) return false;
+        media = next;
+        return true;
+    }
+
+    void Cancel()
+    {
+        std::lock_guard lock(mutex);
+        cancelled = true;
+        if (media) media->Cancel();
+    }
+
+    bool ConnectionFailed()
+    {
+        std::lock_guard lock(mutex);
+        return media && media->ConnectionFailed();
+    }
+
+private:
+    std::mutex mutex;
+    std::shared_ptr<MediaTransport> media;
+};
+
+std::shared_ptr<PreviewRequest> previewRequest;
+PlaybackPath preferredPlaybackPath = PlaybackPath::Direct;
+std::optional<PlaybackPath> recoveryPath;
+bool recoveryAttempted = false;
 struct RemoteOpenResult {
     std::unique_ptr<Playback> player;
     unsigned failedHttpStatus = 0;
     unsigned height = 0;
     std::vector<unsigned> qualities{};
+    PlaybackPath path = PlaybackPath::Direct;
+    bool connectionFailed = false;
+    bool helperUnavailable = false;
 };
 std::future<RemoteOpenResult> previewOpening;
 std::future<void> playbackClosing;
@@ -147,6 +196,7 @@ std::vector<unsigned> previewQualities;
 struct PlaybackResume { double seconds = 0, rate = 1; };
 std::optional<PlaybackResume> previewResume;
 bool previewError = false, previewStop = false;
+bool previewHelperUnavailable = false;
 unsigned previewHttpStatus = 0;
 bool previewLoadPending = false, playWhenReady = false;
 std::wstring biliCookie, qrKey;
@@ -156,7 +206,12 @@ constexpr auto kBilibiliRoute = MediaRoute::Direct;
 BilibiliAccount biliAccount;
 std::optional<LoginQr> loginQr;
 std::optional<BilibiliLoginState> loginStatus;
-std::future<BilibiliLogin> loginRequest;
+PlaybackPath loginPath = PlaybackPath::Direct;
+struct LoginResult {
+    BilibiliLogin login;
+    PlaybackPath path = PlaybackPath::Direct;
+};
+std::future<LoginResult> loginRequest;
 ULONGLONG nextLoginPoll, loginDeadline;
 bool loginAbandoned, loginRestartRequested;
 
@@ -191,18 +246,22 @@ void SetPlaybackSpeed(IMFMediaEngine& engine, double rate)
 
 void StopPreview()
 {
-    if (previewTransport) previewTransport->Cancel();
-    previewTransport.reset();
+    if (previewRequest) previewRequest->Cancel();
+    auto request = std::move(previewRequest);
     if (previewPlayback) {
         try {
-            playbackClosing = std::async(std::launch::async, [player = std::move(previewPlayback)]() mutable {
+            playbackClosing = std::async(std::launch::async,
+                [player = std::move(previewPlayback), request = std::move(request)]() mutable {
                 const auto initialized = RoInitialize(RO_INIT_MULTITHREADED);
                 player.reset();
+                request.reset();
                 if (SUCCEEDED(initialized)) RoUninitialize();
             });
         } catch (...) { previewPlayback.reset(); }
     }
     previewError = previewStop = false;
+    previewHelperUnavailable = recoveryAttempted = false;
+    recoveryPath.reset();
     previewHttpStatus = 0;
     playWhenReady = false;
     previewHeight = 0;
@@ -237,32 +296,37 @@ void OpenRemotePreview(bool freshlyVerified = false)
     if (previewOpening.valid() || playbackClosing.valid() || !view.detail || view.detail->parts.empty()) return;
     try {
         const unsigned part = view.detail->parts[view.part].number;
-        LogDiagnostic(NexusLogLevel::Info, "playback stage=request bvid=%s part=%u signed_in=%d route=%s",
-            view.detail->bvid.c_str(), part, !biliCookie.empty(), MediaRouteName(kBilibiliRoute));
+        const auto recovery = std::exchange(recoveryPath, std::nullopt);
+        const auto firstPath = recovery.value_or(preferredPlaybackPath);
+        recoveryAttempted = recovery.has_value();
+        LogDiagnostic(NexusLogLevel::Info, "playback stage=request bvid=%s part=%u signed_in=%d route=%s path=%s",
+            view.detail->bvid.c_str(), part, !biliCookie.empty(), MediaRouteName(kBilibiliRoute), PlaybackPathName(firstPath));
         std::optional<RemoteTracks> seed;
 #ifdef YAOZHU_INTERACTIVE_PREVIEW
         if (view.category == kSampleCategory && view.slug == kSampleSlug && part == 1)
             seed = std::exchange(remoteSample, std::nullopt);
 #endif
         previewError = false;
+        previewHelperUnavailable = false;
         previewHttpStatus = 0;
-        previewTransport = std::make_shared<atlas_browser::MediaTransport>(kBilibiliRoute, NetworkMedia);
-        const auto generation = previewTransport->Generation();
+        previewRequest = std::make_shared<PreviewRequest>();
         previewOpening = std::async(std::launch::async, [category = view.category, slug = view.slug, part,
             bvid = freshlyVerified ? view.detail->bvid : std::string{},
-            cookie = biliCookie, seed = std::move(seed), transport = previewTransport, generation,
-            quality = preferredHeight]() mutable -> RemoteOpenResult {
+            cookie = biliCookie, seed = std::move(seed), request = previewRequest,
+            quality = preferredHeight, firstPath, allowFallback = !recovery]() mutable -> RemoteOpenResult {
             const auto initialized = RoInitialize(RO_INIT_MULTITHREADED);
             if (FAILED(initialized)) {
                 LogPlaybackFailure("initialize", initialized);
                 return {};
             }
             struct Apartment { ~Apartment() { RoUninitialize(); } } apartment;
-            if (transport->Generation() != generation) return {};
+            if (request->cancelled) return {};
             if (bvid.empty()) {
-                const auto admission = Request(*transport, Page::Detail, category, slug, false);
+                const auto catalog = std::make_shared<MediaTransport>();
+                if (!request->UseTransport(catalog)) return {};
+                const auto admission = Request(*catalog, Page::Detail, category, slug, false);
                 admission->complete.wait(false);
-                if (transport->Generation() != generation) return {};
+                if (request->cancelled) return {};
                 if (admission->result.status != 200) {
                     LogCatalogFailure("verify-video", admission->result);
                     return {};
@@ -274,22 +338,50 @@ void OpenRemotePreview(bool freshlyVerified = false)
                 }
                 bvid = std::move(admission->data.detail->bvid);
             }
-            unsigned failedHttpStatus = 0;
-            auto tracks = seed ? std::move(seed)
-                : NetworkTracks(bvid, part, cookie, *transport, generation, failedHttpStatus, quality);
-            if (transport->Generation() != generation) return {};
-            if (!tracks) return {nullptr, failedHttpStatus};
-            auto player = std::make_unique<Playback>();
-            const auto opened = player->OpenRemote(*tracks, transport);
-            if (FAILED(opened)) {
-                if (transport->Generation() == generation) LogPlaybackFailure("open", opened);
-                player.reset();
-            }
-            return {std::move(player), 0, tracks->height, std::move(tracks->qualities)};
+            const auto attempt = [&](PlaybackPath path) -> RemoteOpenResult {
+                const bool useHelper = path == PlaybackPath::Helper;
+                request->path = path;
+                const auto media = std::make_shared<MediaTransport>(kBilibiliRoute, useHelper ? NetworkMedia : nullptr);
+                const auto generation = media->Generation();
+                if (!request->UseTransport(media)) return {};
+                RemoteOpenResult result;
+                result.path = path;
+                auto tracks = seed ? std::exchange(seed, std::nullopt) : useHelper
+                    ? NetworkTracks(bvid, part, cookie, *media, generation, result.failedHttpStatus, quality, &result.connectionFailed)
+                    : FetchBilibiliTracks(bvid, part, cookie, media.get(), generation, &result.failedHttpStatus, quality,
+                        &result.connectionFailed);
+                if (request->cancelled) return {};
+                if (tracks) {
+                    auto player = std::make_unique<Playback>();
+                    const auto opened = player->OpenRemote(*tracks, media);
+                    if (request->cancelled) return {};
+                    if (SUCCEEDED(opened)) {
+                        result.player = std::move(player);
+                        result.height = tracks->height;
+                        result.qualities = std::move(tracks->qualities);
+                    } else {
+                        LogPlaybackFailure("open", opened);
+                        result.connectionFailed = media->ConnectionFailed();
+                    }
+                }
+                if (!result.player) {
+                    media->Cancel();
+                    request->UseTransport(nullptr);
+                }
+                result.helperUnavailable = useHelper && result.connectionFailed
+                    && NetworkHostStatus() == NetworkHostState::Unavailable;
+                return result;
+            };
+            auto result = attempt(firstPath);
+            if (!result.connectionFailed || !allowFallback || request->cancelled) return result;
+            const auto alternate = Alternate(firstPath);
+            LogDiagnostic(NexusLogLevel::Info, "playback stage=route-fallback from=%s to=%s",
+                PlaybackPathName(firstPath), PlaybackPathName(alternate));
+            return attempt(alternate);
         });
     } catch (...) {
         LogDiagnostic(NexusLogLevel::Warning, "playback stage=schedule-exception");
-        previewTransport.reset();
+        previewRequest.reset();
         previewError = true;
     }
 }
@@ -304,7 +396,7 @@ void UpdatePreview()
         return;
     try {
         auto result = previewOpening.get();
-        if (!previewTransport) return;
+        if (!previewRequest) return;
         previewPlayback = std::move(result.player);
         previewError = !previewPlayback;
         if (previewError) {
@@ -313,14 +405,17 @@ void UpdatePreview()
             previewResume = resume;
             previewError = true;
             previewHttpStatus = result.failedHttpStatus;
+            previewHelperUnavailable = result.helperUnavailable;
+            if (result.connectionFailed) preferredPlaybackPath = PlaybackPath::Direct;
         } else {
             ApplyVolume(*previewPlayback->Engine());
             previewHeight = result.height;
             previewQualities = std::move(result.qualities);
-            LogDiagnostic(NexusLogLevel::Info, "playback stage=engine-opened");
+            preferredPlaybackPath = result.path;
+            LogDiagnostic(NexusLogLevel::Info, "playback stage=engine-opened path=%s", PlaybackPathName(result.path));
         }
     } catch (...) {
-        previewError = previewTransport != nullptr;
+        previewError = previewRequest != nullptr;
         if (previewError) LogDiagnostic(NexusLogLevel::Warning, "playback stage=open-exception");
     }
 }
@@ -567,7 +662,7 @@ void DrawVideoInfo()
                 ImGui::PushID(detail.parts[i].number);
                 if (ImGui::Selectable(title.c_str(), i == view.part) && i != view.part) {
                     view.part = i;
-                    if (previewTransport) previewStop = true;
+                    if (previewRequest) previewStop = true;
                     previewLoadPending = true;
                 }
                 if (i == view.part) ImGui::SetItemDefaultFocus();
@@ -727,7 +822,7 @@ void RequestPlayback()
         return;
     }
     if (!previewOpening.valid()) OpenRemotePreview();
-    playWhenReady = previewOpening.valid() && previewTransport != nullptr;
+    playWhenReady = previewOpening.valid() && previewRequest != nullptr;
 }
 
 void DrawControls(Playback& playback)
@@ -829,9 +924,8 @@ void DrawPlayerActions()
     ImGui::EndChild();
 }
 
-void DrawPlaybackLoading(ImDrawList& draw, ImVec2 origin, ImVec2 size)
+void DrawPlaybackLoading(ImDrawList& draw, ImVec2 origin, ImVec2 size, const char* label)
 {
-    constexpr char label[] = "正在缓冲…";
     const ImVec2 end{origin.x + size.x, origin.y + size.y};
     const ImVec2 center{origin.x + size.x * 0.5f, origin.y + size.y * 0.5f};
     const auto text = ImGui::CalcTextSize(label);
@@ -894,13 +988,25 @@ void DrawPlayer(ID3D11Device* device, bool freshlyVerified)
         const auto frame = previewPlayback ? previewPlayback->UpdateFrame(device, context.Get()) : S_OK;
         if (FAILED(frame)) {
             LogPlaybackFailure("frame", frame);
+            const bool connectionFailed = previewRequest && previewRequest->ConnectionFailed();
+            const bool recover = connectionFailed && !recoveryAttempted;
+            const auto resume = recover ? CurrentPlaybackResume() : std::nullopt;
+            const bool resumePlaying = recover && (playWhenReady || (!player->IsPaused() && !player->IsEnded()));
+            const auto alternate = recover ? Alternate(previewRequest->path.load()) : PlaybackPath::Direct;
             StopPreview();
-            previewError = true;
+            if (connectionFailed) preferredPlaybackPath = PlaybackPath::Direct;
+            if (recover) {
+                LogDiagnostic(NexusLogLevel::Info, "playback stage=route-recovery to=%s", PlaybackPathName(alternate));
+                recoveryPath = alternate;
+                previewResume = resume;
+                playWhenReady = resumePlaying;
+                previewLoadPending = true;
+            } else previewError = true;
         }
     }
     auto* engine = previewPlayback ? previewPlayback->Engine() : nullptr;
     const bool canStart = remoteSelected && !previewOpening.valid() && !playbackClosing.valid();
-    const bool resolving = previewOpening.valid() && previewTransport;
+    const bool resolving = previewOpening.valid() && previewRequest;
     const bool waitingToPreload = remoteSelected && previewLoadPending;
     bool pictureHovered = false;
     if (engine || canStart || resolving || waitingToPreload) {
@@ -908,7 +1014,7 @@ void DrawPlayer(ID3D11Device* device, bool freshlyVerified)
         pictureHovered = ImGui::IsItemHovered();
         if (pictureHovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     } else ImGui::Dummy(size);
-    const bool buffering = view.detailRequest || (previewOpening.valid() && previewTransport) || waitingToPreload
+    const bool buffering = view.detailRequest || resolving || waitingToPreload
         || (engine && !engine->IsEnded() && (engine->IsSeeking()
             || engine->GetReadyState() < (engine->IsPaused() ? MF_MEDIA_ENGINE_READY_HAVE_CURRENT_DATA
                 : MF_MEDIA_ENGINE_READY_HAVE_FUTURE_DATA)));
@@ -930,7 +1036,7 @@ void DrawPlayer(ID3D11Device* device, bool freshlyVerified)
         else if (playbackClosing.valid()) label = "正在停止播放…";
         else if (remoteSelected) {
             if (previewHttpStatus == 412) label = "B 站拒绝了播放请求（412）";
-            else if (previewError && NetworkHostStatus() == NetworkHostState::Unavailable) label = "网络助手未就绪，可重试";
+            else if (previewError && previewHelperUnavailable) label = "直连失败，网络助手未就绪";
             else label = previewError ? "播放失败，可重试" : "视频已就绪";
         }
         const auto text = ImGui::CalcTextSize(label);
@@ -946,7 +1052,11 @@ void DrawPlayer(ID3D11Device* device, bool freshlyVerified)
             ImGui::GetColorU32(kMuted), label);
         draw->PopClipRect();
     }
-    if (buffering) DrawPlaybackLoading(*draw, origin, size);
+    if (buffering) {
+        const bool connectingHelper = resolving && previewRequest->path == PlaybackPath::Helper
+            && NetworkHostStatus() != NetworkHostState::Ready;
+        DrawPlaybackLoading(*draw, origin, size, connectingHelper ? "正在连接网络助手…" : "正在缓冲…");
+    }
     if (engine) {
         DrawControls(*previewPlayback);
     } else if (remoteSelected && !previewOpening.valid() && !playbackClosing.valid()) {
@@ -957,7 +1067,7 @@ void DrawPlayer(ID3D11Device* device, bool freshlyVerified)
             if (view.browserError) Text("无法打开默认浏览器。");
         } else if (Action(previewError ? "重新获取播放地址" : "播放 B 站视频", true)) RequestPlayback();
     } else if (previewOpening.valid()) {
-        if (previewTransport) {
+        if (previewRequest) {
             if (playWhenReady) MutedText("缓冲完成后将播放");
             else if (Action("缓冲后播放", true)) RequestPlayback();
             FitOnLine("取消加载");
@@ -1057,15 +1167,27 @@ void ClearBilibiliLogin()
 void RequestBilibiliLogin()
 {
     try {
-        loginRequest = std::async(std::launch::async, [key = qrKey] {
+        loginRequest = std::async(std::launch::async, [key = qrKey, path = qrKey.empty() ? preferredPlaybackPath : loginPath] {
             const auto initialized = RoInitialize(RO_INIT_MULTITHREADED);
             if (FAILED(initialized)) {
                 LogDiagnostic(NexusLogLevel::Warning, "bilibili operation=login stage=initialize hresult=0x%08lX",
                     static_cast<unsigned long>(initialized));
-                return BilibiliLogin{};
+                return LoginResult{};
             }
             struct Apartment { ~Apartment() { RoUninitialize(); } } apartment;
-            return NetworkLogin(key, kBilibiliRoute);
+            if (!key.empty()) return LoginResult{path == PlaybackPath::Helper
+                ? NetworkLogin(key, kBilibiliRoute) : PollBilibiliLogin(key, kBilibiliRoute), path};
+            const auto start = [](PlaybackPath route, bool* connectionFailed) {
+                return route == PlaybackPath::Helper ? NetworkLogin({}, kBilibiliRoute, connectionFailed)
+                    : StartBilibiliLogin(kBilibiliRoute, connectionFailed);
+            };
+            bool connectionFailed = false;
+            auto result = start(path, &connectionFailed);
+            if (!connectionFailed) return LoginResult{std::move(result), path};
+            const auto alternate = Alternate(path);
+            LogDiagnostic(NexusLogLevel::Info, "bilibili operation=login-qr stage=route-fallback from=%s to=%s",
+                PlaybackPathName(path), PlaybackPathName(alternate));
+            return LoginResult{start(alternate, nullptr), alternate};
         });
     } catch (...) {
         LogDiagnostic(NexusLogLevel::Warning, "bilibili operation=login stage=schedule-exception");
@@ -1083,8 +1205,8 @@ void UpdateBilibiliLogin()
     }
     if (loginRequest.valid()) {
         if (loginRequest.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return;
-        BilibiliLogin result;
-        try { result = loginRequest.get(); }
+        LoginResult completed;
+        try { completed = loginRequest.get(); }
         catch (...) {
             if (!loginAbandoned) LogDiagnostic(NexusLogLevel::Warning, "bilibili operation=login stage=request-exception");
         }
@@ -1092,6 +1214,7 @@ void UpdateBilibiliLogin()
             if (std::exchange(loginRestartRequested, false)) RequestBilibiliLogin();
             return;
         }
+        auto& result = completed.login;
         loginStatus = result.state;
         if (!result.key.empty()) {
             loginQr = EncodeLoginQr(result.link);
@@ -1101,8 +1224,9 @@ void UpdateBilibiliLogin()
                 return;
             }
             qrKey = std::move(result.key);
+            loginPath = completed.path;
             loginDeadline = now + 180000;
-            LogDiagnostic(NexusLogLevel::Info, "bilibili operation=login-qr stage=ready route=%s", MediaRouteName(kBilibiliRoute));
+            LogDiagnostic(NexusLogLevel::Info, "bilibili operation=login-qr stage=ready path=%s", PlaybackPathName(loginPath));
         }
         if (result.state == BilibiliLoginState::Waiting || result.state == BilibiliLoginState::Scanned) {
             nextLoginPoll = now + 2000;
@@ -1113,7 +1237,7 @@ void UpdateBilibiliLogin()
             biliAccount = std::move(result.account);
             if (result.state == BilibiliLoginState::SignedIn)
                 LogDiagnostic(NexusLogLevel::Info, "bilibili operation=login stage=signed-in");
-            if (result.state == BilibiliLoginState::SignedIn && (previewTransport || previewHttpStatus == 412))
+            if (result.state == BilibiliLoginState::SignedIn && (previewRequest || previewHttpStatus == 412))
                 ReloadRemoteQuality(preferredHeight);
         }
     } else if (!qrKey.empty() && now >= nextLoginPoll) {
@@ -1134,7 +1258,7 @@ bool DrawBilibiliLogin()
         MutedText("登录在本次插件运行有效。");
         if (Action("退出 B 站登录")) {
             ClearBilibiliLogin();
-            if (previewTransport) ReloadRemoteQuality(preferredHeight);
+            if (previewRequest) ReloadRemoteQuality(preferredHeight);
         }
         return false;
     }
@@ -1448,6 +1572,7 @@ void Unload()
         try { loginRequest.get(); } catch (...) {}
     }
     loginAbandoned = false;
+    loginPath = preferredPlaybackPath = PlaybackPath::Direct;
 #ifdef YAOZHU_INTERACTIVE_PREVIEW
     remoteSample.reset();
     revealSample = false;
@@ -1512,7 +1637,7 @@ extern "C" __declspec(dllexport) AddonDefinition_t* GetAddonDef()
     constexpr auto updateLink = "https://github.com/bruceli0305/YaoZhuGuide";
 #endif
     static AddonDefinition_t definition{0xEA4022D7u, 6, name,
-        {2, 0, 2, 0}, "gw2.org.cn", "【激战2的小夭竺】视频攻略大全",
+        {2, 0, 3, 0}, "gw2.org.cn", "【激战2的小夭竺】视频攻略大全",
         Load, Unload, AF_None, provider, updateLink};
     return &definition;
 }

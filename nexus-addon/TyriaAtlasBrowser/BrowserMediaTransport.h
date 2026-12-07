@@ -17,6 +17,7 @@ struct MediaBytes
     // Private-origin diagnostics only. Never include URLs, headers or cookies.
     const char* failure = "none";
     unsigned nativeError = 0, upstreamStatus = 0;
+    bool connectionFailed = false;
     uint64_t elapsedMs = 0, transferred = 0, totalLength = 0;
     std::wstring contentRange;
     std::vector<unsigned char> bytes;
@@ -38,6 +39,7 @@ struct MediaRead
 std::wstring CatalogApiUrl(const std::wstring& localPath);
 bool IsPlaybackMediaUrl(const std::wstring& uri);
 bool ParseMediaRange(const std::wstring& header, uint64_t& start, uint64_t& end);
+bool IsMediaConnectionError(unsigned error);
 
 enum class MediaRoute { SystemProxy, Direct };
 
@@ -57,6 +59,7 @@ public:
     void Stop();
     uint64_t Generation() const { return m_generation.load(); }
     MediaRoute Route() const { return m_mediaRoute; }
+    bool ConnectionFailed() const { return m_connectionFailed.load(); }
 private:
     struct HttpSessions;
     void Run();
@@ -64,6 +67,7 @@ private:
     const MediaRoute m_mediaRoute;
     const MediaFetcher m_fetchMedia;
     std::atomic_uint64_t m_generation = 1;
+    std::atomic_bool m_connectionFailed = false;
     std::mutex m_mutex;
     std::condition_variable m_ready;
     std::deque<std::shared_ptr<MediaRead>> m_queue;

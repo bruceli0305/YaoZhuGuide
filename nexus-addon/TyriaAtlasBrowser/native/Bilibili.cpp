@@ -254,11 +254,13 @@ struct DnsProbeOptions {
 
 std::optional<JsonObject> Get(const char* operation, const wchar_t* host, const std::wstring& path, const std::wstring& referer,
     MediaRoute route, std::wstring_view cookie, Cookies* incoming, unsigned* failedHttpStatus,
-    DnsProbeOptions probe = {})
+    DnsProbeOptions probe = {}, bool* connectionFailed = nullptr)
 {
     const auto started = GetTickCount64();
     DWORD status = 0;
     const auto fail = [&](const char* stage, DWORD error = 0) -> std::optional<JsonObject> {
+        if (connectionFailed)
+            *connectionFailed = atlas_browser::IsMediaConnectionError(error) || std::string_view(stage) == "deadline";
         LogDiagnostic(NexusLogLevel::Warning, "bilibili operation=%s stage=%s route=%s http=%lu winhttp=%lu elapsed_ms=%llu",
             operation, stage, MediaRouteName(route), status, error, GetTickCount64() - started);
         return {};
@@ -357,9 +359,10 @@ std::wstring DecodeQuery(std::wstring_view text)
 }
 
 std::optional<JsonObject> Data(const char* operation, const wchar_t* host, const std::wstring& path, const std::wstring& referer,
-    MediaRoute route, std::wstring_view cookie = {}, Cookies* incoming = nullptr, unsigned* failedHttpStatus = nullptr)
+    MediaRoute route, std::wstring_view cookie = {}, Cookies* incoming = nullptr, unsigned* failedHttpStatus = nullptr,
+    bool* connectionFailed = nullptr)
 {
-    const auto result = Get(operation, host, path, referer, route, cookie, incoming, failedHttpStatus);
+    const auto result = Get(operation, host, path, referer, route, cookie, incoming, failedHttpStatus, {}, connectionFailed);
     if (!result) return {};
     const auto code = result->GetNamedNumber(L"code", -1);
     if (code != 0) {
@@ -385,9 +388,11 @@ std::wstring MediaUrl(const JsonObject& value)
 
 }
 
-BilibiliLogin StartBilibiliLogin(MediaRoute route)
+BilibiliLogin StartBilibiliLogin(MediaRoute route, bool* connectionFailed)
 {
-    const auto data = Data("login-qr", kPassport, L"/x/passport-login/web/qrcode/generate", kWebReferer, route);
+    if (connectionFailed) *connectionFailed = false;
+    const auto data = Data("login-qr", kPassport, L"/x/passport-login/web/qrcode/generate", kWebReferer, route, {}, nullptr,
+        nullptr, connectionFailed);
     if (!data) return {};
     const auto key = data->GetNamedString(L"qrcode_key", L"");
     const auto url = data->GetNamedString(L"url", L"");
@@ -500,16 +505,18 @@ bool ProbeBilibiliDns(std::wstring_view referenceAddress)
 }
 
 std::optional<RemoteTracks> FetchBilibiliTracks(std::string_view video, unsigned part, std::wstring_view cookie,
-    const atlas_browser::MediaTransport* transport, uint64_t generation, unsigned* failedHttpStatus, unsigned preferredHeight)
+    const atlas_browser::MediaTransport* transport, uint64_t generation, unsigned* failedHttpStatus, unsigned preferredHeight,
+    bool* connectionFailed)
 {
     if (failedHttpStatus) *failedHttpStatus = 0;
+    if (connectionFailed) *connectionFailed = false;
     const auto cancelled = [&] { return transport && transport->Generation() != generation; };
     const auto referer = WatchUrl(video, part);
     if (referer.empty() || cancelled()) return {};
     const auto route = transport ? transport->Route() : MediaRoute::Direct;
     const std::wstring bvid(winrt::to_hstring(video));
     const auto detail = Data("video-view", kBilibiliApi, L"/x/web-interface/view?bvid=" + bvid,
-        referer, route, cookie, nullptr, failedHttpStatus);
+        referer, route, cookie, nullptr, failedHttpStatus, connectionFailed);
     if (!detail || cancelled()) return {};
     const auto owner = detail->GetNamedObject(L"owner", nullptr);
     if (detail->GetNamedString(L"bvid", L"") != bvid || !owner || owner.GetNamedNumber(L"mid", 0) != kCreatorId) {
@@ -535,7 +542,7 @@ std::optional<RemoteTracks> FetchBilibiliTracks(std::string_view video, unsigned
     std::wstring playPath = L"/x/player/playurl?bvid=" + bvid + L"&cid=" + std::to_wstring(cid) + L"&fnval=16&qn=";
     playPath += requestedQuality;
     const auto result = Data("play-url", kBilibiliApi,
-        playPath, referer, route, cookie, nullptr, failedHttpStatus);
+        playPath, referer, route, cookie, nullptr, failedHttpStatus, connectionFailed);
     if (!result) return {};
     const auto dash = result->GetNamedObject(L"dash", nullptr);
     if (!dash) {

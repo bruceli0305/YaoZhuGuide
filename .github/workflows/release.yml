@@ -33,7 +33,7 @@ jobs:
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vs) { throw 'Visual Studio C++ toolchain is missing' }
-          if ($env:RELEASE_VERSION -ne '2.0.2') { throw 'Release tag does not match the native source version' }
+          if ($env:RELEASE_VERSION -ne '2.0.3') { throw 'Release tag does not match the native source version' }
           $msbuild = Join-Path $vs 'MSBuild\Current\Bin\amd64\MSBuild.exe'
           ./package-native-release.ps1 -PlatformToolset v143 -MSBuildPath $msbuild
       - name: Check release contents

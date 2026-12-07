@@ -87,6 +87,12 @@ MediaTransport::MediaTransport(MediaRoute mediaRoute, MediaFetcher fetchMedia)
 
 MediaTransport::~MediaTransport() { Stop(); }
 
+bool IsMediaConnectionError(unsigned error)
+{
+    return error == ERROR_WINHTTP_TIMEOUT || error == ERROR_WINHTTP_NAME_NOT_RESOLVED
+        || error == ERROR_WINHTTP_CANNOT_CONNECT || error == ERROR_WINHTTP_CONNECTION_ERROR;
+}
+
 bool MediaTransport::Submit(const std::shared_ptr<MediaRead>& read)
 {
     std::lock_guard lock(m_mutex);
@@ -144,6 +150,8 @@ void MediaTransport::Run()
             }
         }
         catch (...) { read->result = {}; read->result.failure = "exception"; }
+        if (!read->catalog && !read->prefetch && read->generation == Generation() && read->result.connectionFailed)
+            m_connectionFailed = true;
         read->complete = true;
         read->complete.notify_all();
     }
@@ -160,6 +168,7 @@ MediaBytes MediaTransport::Fetch(const MediaRead& read, HttpSessions& sessions)
     const auto failure = [&](const char* stage, unsigned error = 0) {
         result.failure = stage;
         result.nativeError = error;
+        result.connectionFailed = IsMediaConnectionError(error) || std::string_view(stage) == "deadline";
         result.elapsedMs = elapsed();
         result.bytes.clear();
         return result;

@@ -233,7 +233,6 @@ bool Download(const std::filesystem::path& executable)
 
 std::mutex installMutex;
 std::filesystem::path executable, plugin;
-std::jthread installer;
 ULONGLONG nextAttempt = 0;
 std::atomic<NetworkHostState> networkState = NetworkHostState::Unavailable;
 
@@ -324,7 +323,10 @@ private:
         PROCESS_INFORMATION info{};
         if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
             CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, executable.parent_path().c_str(),
-            &startup.StartupInfo, &info)) return false;
+            &startup.StartupInfo, &info)) {
+            LogDiagnostic(NexusLogLevel::Warning, "network-helper stage=start-failed win32=%lu", GetLastError());
+            return false;
+        }
         CloseHandle(info.hThread);
         process_.Reset(info.hProcess);
         LogDiagnostic(NexusLogLevel::Info, "network-helper stage=started pid=%lu", info.dwProcessId);
@@ -345,15 +347,14 @@ Frame Request(Command command, MediaRoute route = MediaRoute::Direct)
     return request;
 }
 
-void Prepare()
+bool ExchangeControl(Frame& request, Frame& reply)
 {
-    std::lock_guard lock(control.mutex);
-    auto request = Request(Hello);
-    Frame reply;
-    if (control.Exchange(request, reply) && reply.Get<uint32_t>() == 1 && reply.End()) {
-        networkState = NetworkHostState::Ready;
-        LogDiagnostic(NexusLogLevel::Info, "network-helper stage=ready");
-    } else networkState = NetworkHostState::Unavailable;
+    const bool starting = networkState != NetworkHostState::Ready;
+    if (starting) networkState = NetworkHostState::Installing;
+    const bool exchanged = control.Exchange(request, reply);
+    networkState = exchanged ? NetworkHostState::Ready : NetworkHostState::Unavailable;
+    if (exchanged && starting) LogDiagnostic(NexusLogLevel::Info, "network-helper stage=ready");
+    return exchanged;
 }
 
 void PutLogin(Frame& response, const BilibiliLogin& login)
@@ -380,7 +381,11 @@ Frame Dispatch(Frame& request, std::unique_ptr<MediaTransport>& transport)
     if (command == Hello && request.End()) response.Put<uint32_t>(1);
     else if (command == Login) {
         const auto key = request.GetString<wchar_t>(128);
-        if (request.End()) PutLogin(response, key.empty() ? StartBilibiliLogin(route) : PollBilibiliLogin(key, route));
+        if (request.End()) {
+            bool connectionFailed = false;
+            PutLogin(response, key.empty() ? StartBilibiliLogin(route, &connectionFailed) : PollBilibiliLogin(key, route));
+            if (connectionFailed) response.Put<uint32_t>(1);
+        }
     } else if (command == Tracks) {
         const auto bvid = request.GetString<char>(12);
         const auto part = request.Get<unsigned>();
@@ -388,10 +393,15 @@ Frame Dispatch(Frame& request, std::unique_ptr<MediaTransport>& transport)
         const auto preferredHeight = request.End() ? 0 : request.Get<unsigned>();
         if (!request.End() || preferredHeight > 1080 || cookie.find_first_of(L"\r\n") != std::wstring::npos) return response;
         unsigned http = 0;
+        bool connectionFailed = false;
         const auto& network = getTransport();
-        const auto tracks = FetchBilibiliTracks(bvid, part, cookie, &network, network.Generation(), &http, preferredHeight);
+        const auto tracks = FetchBilibiliTracks(bvid, part, cookie, &network, network.Generation(), &http, preferredHeight,
+            &connectionFailed);
         response.Put(http);
-        if (!tracks) return response;
+        if (!tracks) {
+            if (connectionFailed) response.Put<uint32_t>(1);
+            return response;
+        }
         response.PutString<wchar_t>(tracks->video);
         response.PutString<wchar_t>(tracks->audio);
         response.Put(tracks->durationMs);
@@ -414,7 +424,7 @@ Frame Dispatch(Frame& request, std::unique_ptr<MediaTransport>& transport)
         read->complete.wait(false);
         const auto& result = read->result;
         response.Put(result.status);
-        response.Put(result.nativeError);
+        response.Put(result.connectionFailed && !result.nativeError ? static_cast<unsigned>(ERROR_WINHTTP_TIMEOUT) : result.nativeError);
         response.Put(result.upstreamStatus);
         response.Put(result.transferred);
         response.Put(result.totalLength);
@@ -435,19 +445,10 @@ void PrepareNetworkHost(std::filesystem::path directory, HMODULE module)
     if (!length || length >= ARRAYSIZE(path)) return;
     plugin = std::filesystem::path(std::wstring_view(path, length));
     executable = directory / L"network" / sha / L"CoSNetwork.exe";
-    networkState = NetworkHostState::Installing;
-    installer = std::jthread([] {
-        try { Prepare(); }
-        catch (...) {
-            networkState = NetworkHostState::Unavailable;
-            LogDiagnostic(NexusLogLevel::Warning, "network-helper stage=prepare-failed");
-        }
-    });
 }
 
 void StopNetworkHost()
 {
-    if (installer.joinable()) installer.join();
     control.Close();
     mediaOne.Close();
     mediaTwo.Close();
@@ -459,30 +460,36 @@ void StopNetworkHost()
 
 NetworkHostState NetworkHostStatus() { return networkState.load(); }
 
-BilibiliLogin NetworkLogin(std::wstring_view key, MediaRoute route)
+BilibiliLogin NetworkLogin(std::wstring_view key, MediaRoute route, bool* connectionFailed)
 {
+    if (connectionFailed) *connectionFailed = false;
     auto request = Request(Login, route);
     request.PutString(key);
     Frame reply;
     std::lock_guard lock(control.mutex);
-    if (!control.Exchange(request, reply)) {
-        networkState = NetworkHostState::Unavailable;
+    if (!ExchangeControl(request, reply)) {
+        if (connectionFailed) *connectionFailed = true;
         return {};
     }
-    networkState = NetworkHostState::Ready;
     const auto state = reply.Get<uint32_t>();
     auto link = reply.GetString<char>(271);
     auto qrKey = reply.GetString<wchar_t>(128);
     auto cookie = reply.GetString<wchar_t>(4096);
     const auto uid = reply.Get<uint64_t>();
     auto name = reply.GetString<char>(400);
+    if (state == static_cast<uint32_t>(BilibiliLoginState::Error) && !reply.End()) {
+        const bool couldNotConnect = reply.Get<uint32_t>() == 1 && reply.End();
+        if (connectionFailed) *connectionFailed = couldNotConnect;
+        return {};
+    }
     if (!reply.End() || state > static_cast<uint32_t>(BilibiliLoginState::Error)) return {};
     return {static_cast<BilibiliLoginState>(state), std::move(link), std::move(qrKey), std::move(cookie), {uid, std::move(name)}};
 }
 
 std::optional<RemoteTracks> NetworkTracks(std::string_view bvid, unsigned part, std::wstring_view cookie,
-    const MediaTransport& transport, uint64_t generation, unsigned& http, unsigned preferredHeight)
+    const MediaTransport& transport, uint64_t generation, unsigned& http, unsigned preferredHeight, bool* connectionFailed)
 {
+    if (connectionFailed) *connectionFailed = false;
     auto request = Request(Tracks, transport.Route());
     request.PutString(bvid);
     request.Put(part);
@@ -491,13 +498,17 @@ std::optional<RemoteTracks> NetworkTracks(std::string_view bvid, unsigned part, 
     Frame reply;
     std::lock_guard lock(control.mutex);
     if (transport.Generation() != generation) return {};
-    if (!control.Exchange(request, reply)) {
-        networkState = NetworkHostState::Unavailable;
+    if (!ExchangeControl(request, reply)) {
+        if (connectionFailed) *connectionFailed = true;
         return {};
     }
-    networkState = NetworkHostState::Ready;
     http = reply.Get<unsigned>();
     if (reply.End()) return {};
+    if (reply.bytes.size() == 2 * sizeof(uint32_t)) {
+        const bool couldNotConnect = reply.Get<uint32_t>() == 1 && reply.End();
+        if (connectionFailed) *connectionFailed = couldNotConnect;
+        return {};
+    }
     RemoteTracks tracks;
     tracks.video = reply.GetString<wchar_t>(8192);
     tracks.audio = reply.GetString<wchar_t>(8192);
@@ -527,12 +538,18 @@ MediaBytes NetworkMedia(const MediaRead& read, MediaRoute route)
     request.Put(read.end);
     Frame reply;
     std::unique_lock first(mediaOne.mutex, std::try_to_lock);
-    if (first) mediaOne.Exchange(request, reply);
+    bool exchanged = false;
+    if (first) exchanged = mediaOne.Exchange(request, reply);
     else {
         std::lock_guard second(mediaTwo.mutex);
-        mediaTwo.Exchange(request, reply);
+        exchanged = mediaTwo.Exchange(request, reply);
     }
     MediaBytes result;
+    if (!exchanged) {
+        result.failure = "network-helper";
+        result.connectionFailed = true;
+        return result;
+    }
     result.status = reply.Get<unsigned>();
     result.nativeError = reply.Get<unsigned>();
     result.upstreamStatus = reply.Get<unsigned>();
@@ -542,6 +559,7 @@ MediaBytes NetworkMedia(const MediaRead& read, MediaRoute route)
     if (!reply.valid || reply.bytes.size() - reply.offset > 1024 * 1024) result = {};
     else result.bytes.assign(reply.bytes.begin() + static_cast<ptrdiff_t>(reply.offset), reply.bytes.end());
     if (result.status != 206) result.failure = "network-helper";
+    result.connectionFailed = IsMediaConnectionError(result.nativeError);
     return result;
 }
 
